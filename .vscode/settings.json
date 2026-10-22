@@ -1,0 +1,13 @@
+{
+    "// note": "The venv lives one level above this folder (thesis/.venv), so VSCode cannot auto-discover it. Pinned here.",
+    "python.defaultInterpreterPath": "${workspaceFolder}/../.venv/Scripts/python.exe",
+    "python.terminal.activateEnvironment": true,
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/src",
+        "${workspaceFolder}/../pyGandalf"
+    ],
+    "files.exclude": {
+        "**/__pycache__": true,
+        "**/*.egg-info": true
+    }
+}

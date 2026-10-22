@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+# Taichi offline kernel cache
+.cache/
+# run outputs
+*.npz
+*.log
+scaling.csv
+scaling.json

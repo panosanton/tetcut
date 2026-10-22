@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pygandalf-tetcut"
+version = "0.1.0"
+description = "Interactive GPU cutting of tetrahedral meshes with corotational FEM, as a pyGandalf extension"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Panagiotis Antonakakis", email = "csd5137@csd.uoc.gr" }]
+keywords = ["FEM", "cutting", "tetrahedral mesh", "GPU", "Taichi", "pyGandalf",
+            "soft body", "simulation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+
+# pyGandalf is NOT listed here: it has no PyPI release, so it is installed
+# separately (`pip install -e path/to/pyGandalf`). tetcut imports it and never
+# modifies it.
+dependencies = [
+    "numpy>=2.0",
+    "taichi>=1.7.4",
+    "tetgen>=0.6.7",
+    "trimesh>=4.2.0",
+    "fast-simplification",
+    "networkx",
+    "pymeshfix",
+    "pyvista>=0.46",
+    "scipy>=1.12",
+    "PyGLM>=2.7.1",
+    "PyOpenGL>=3.1.7",
+    "glfw>=2.7.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+sofa = []          # requires SofaPython3, which is not pip-installable
+bench = ["psutil", "matplotlib"]
+
+[project.urls]
+Repository = "https://github.com/panosanton/tetcut"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"tetcut.assets" = ["shaders/*.vs", "shaders/*.fs", "models/*.obj"]

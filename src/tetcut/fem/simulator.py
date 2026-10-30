@@ -67,6 +67,7 @@ class _FEMSimulator:
                  density:         float,
                  gravity:         np.ndarray,
                  damping:         float = 0.0,
+                 volumetric:      bool  = False,
                  capacity_verts:  int   = None,
                  capacity_tets:   int   = None,
                  capacity_factor: int   = 4):
@@ -87,6 +88,25 @@ class _FEMSimulator:
         self._la      = float(young_modulus * poisson_ratio /
                               ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio)))
         self._density = float(density)
+
+        # Volumetric (lambda) term, off by default.
+        #
+        # Historically `_la` was computed here and never used: the stress was
+        # P = 2 mu (F - R) with no volumetric term, which is the lambda = 0 case
+        # of isotropic linear elasticity. The consequence, measured in
+        # tests/test_material_model.py, is that `poisson_ratio` did NOT control
+        # compressibility -- it only rescaled stiffness through mu -- so the
+        # realised constants were nu_eff = 0 and E_eff = E / (1 + nu) for every
+        # value of the argument.
+        #
+        # `volumetric=True` adds the term and realises the requested (E, nu).
+        # It defaults to False so existing results stay reproducible, and
+        # because linear tetrahedra lock volumetrically as nu approaches 0.5:
+        # enabling it with a tissue-like nu will stiffen the mesh artificially
+        # unless a mixed or stabilised formulation is adopted. Measure before
+        # switching it on -- `_effective_constants()` reports what you get.
+        self._volumetric = bool(volumetric)
+        self._la_eff     = self._la if self._volumetric else 0.0
         self._gravity = gravity.astype(np.float32)
         self._damping = float(damping)
 
@@ -156,6 +176,33 @@ class _FEMSimulator:
     @property
     def vertex_count(self) -> int:
         return self._n_verts
+
+    def effective_constants(self) -> dict:
+        """
+        The material constants this simulator actually realises, as opposed to
+        the ones passed in.
+
+        With `volumetric=False` (the default) the stress carries no lambda term,
+        so the material is the lambda = 0 case: no Poisson effect at all, and a
+        Young's modulus of 2*mu = E/(1+nu). With `volumetric=True` the requested
+        constants are realised exactly.
+
+        Use these, not the constructor arguments, in any comparison against an
+        analytical elasticity solution or in any text that states what material
+        was simulated.
+        """
+        mu, la = self._mu, self._la_eff
+        # `volumetric` reports the FLAG, not whether lambda happens to be
+        # nonzero: a run with volumetric=True and poisson_ratio=0 legitimately
+        # has lambda = 0, and conflating the two made it look as though the term
+        # were disabled.
+        if la == 0.0:
+            return dict(mu=mu, lam=0.0, young_modulus=2.0 * mu,
+                        poisson_ratio=0.0, volumetric=self._volumetric)
+        return dict(mu=mu, lam=la,
+                    young_modulus=mu * (3.0 * la + 2.0 * mu) / (la + mu),
+                    poisson_ratio=la / (2.0 * (la + mu)),
+                    volumetric=self._volumetric)
 
     def _upload_padded_vec3(self, field, data: np.ndarray) -> None:
         pad = np.zeros((self._capacity_verts, 3), dtype=np.float32)
@@ -498,6 +545,14 @@ class _FEMSimulator:
         For vertex 3 (the anchor), it is W * 2*mu * ||B.T @ [1,1,1]||^2.
         The result is component-independent due to isotropy.
         Called once at init; must be called again if topology changes.
+
+        Volumetric term: its exact diagonal entry is W * lambda * B[u,d]^2,
+        which unlike the mu term DOES depend on the component d. Averaging over
+        the three components gives W * lambda * (B @ B.T)[u,u] / 3, so the
+        combined scale is W * (2*mu + lambda/3) and the per-vertex scalar layout
+        is preserved. The average is exact for the trace and only approximate
+        per component, which is harmless: this array is a Jacobi preconditioner,
+        so it affects CG convergence rate, never the solution.
         """
         for i in range(n_v):
             self._diag_K[i] = 0.0
@@ -505,7 +560,7 @@ class _FEMSimulator:
             verts = self._tets[c]
             B_c   = self._B[c]
             W_c   = self._W[c]
-            scale = W_c * 2.0 * self._mu
+            scale = W_c * (2.0 * self._mu + self._la_eff / 3.0)
             BBt   = B_c @ B_c.transpose()
             for u in ti.static(range(3)):
                 self._diag_K[verts[u]] += scale * BBt[u, u]
@@ -551,7 +606,14 @@ class _FEMSimulator:
 
             # Polar decomposition: F = R @ S, R is rotation (faster than SVD)
             R, S = ti.polar_decompose(F)
+            # Corotational stress. The second term is the volumetric part,
+            # d/dF of (lambda/2) * tr(R^T F - I)^2 with R held fixed; it reduces
+            # to lambda * tr(epsilon) * I at small strain, which is what makes
+            # the Poisson ratio mean anything. _la_eff is 0 unless the simulator
+            # was built with volumetric=True (see __init__).
             P = 2.0 * self._mu * (F - R)
+            if ti.static(self._la_eff != 0.0):
+                P += self._la_eff * ((R.transpose() @ F).trace() - 3.0) * R
             H = -self._W[c] * P @ self._B[c].transpose()
 
             for i in ti.static(range(3)):
@@ -617,7 +679,15 @@ class _FEMSimulator:
                     else:
                         dD[d, u] = 1
                     dF = dD @ B_c
+                    # Jacobian of the stress with the rotation held fixed at
+                    # R = I, matching how this matrix has always been built
+                    # (from rest shape only, so it stays constant across the
+                    # solve). The volumetric part is then lambda * tr(dF) * I.
+                    # Both terms are positive semi-definite, so A = M - dt^2 K
+                    # stays symmetric positive definite and CG remains valid.
                     dP = 2.0 * self._mu * dF
+                    if ti.static(self._la_eff != 0.0):
+                        dP += self._la_eff * dF.trace() * ti.Matrix.identity(ti.f32, 3)
                     dH = -W_c * dP @ B_c.transpose()
                     for i in ti.static(range(3)):
                         for j in ti.static(range(3)):

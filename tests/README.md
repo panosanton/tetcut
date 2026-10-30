@@ -1,0 +1,64 @@
+# FEM verification suite
+
+Answers a question none of the project's other measurements touch: not "does it
+blow up" but "does it compute elasticity correctly". A simulation can be
+perfectly stable and consistently wrong.
+
+Run from the repository root, so `pyGandalf` resolves to this checkout rather
+than to wherever the editable install points:
+
+    python -m pytest tests -q                       # everything
+    python -m pytest tests/test_patch_test.py -v    # one file
+    python -m pytest tests -q -k "not cantilever"    # skip the slow one
+
+The suite drives `_FEMSimulator` directly: no window, no ECS, no rendering.
+Roughly 3 minutes in full, most of it the cantilever.
+
+`tests/test_components.py`, `test_ecs.py`, `test_opengl_utility_libs.py` and
+`test_wgpu_utility_libs.py` are **upstream pyGandalf tests**, not part of this
+work. The two graphics ones fail headless because they need a live GL/WGPU
+context; that is pre-existing and unrelated.
+
+## Files
+
+| file | what it establishes |
+|---|---|
+| `femkit.py` | helpers: Kuhn grid meshes, rigid/affine transforms, a float64 NumPy twin of the force model, sparse stiffness assembly, a static solver |
+| `test_rigid_invariance.py` | a rigid motion produces no force (the defining property of corotational elasticity) |
+| `test_patch_test.py` | a uniform deformation is reproduced exactly and interior nodes carry no net force (the assembly is correct) |
+| `test_stiffness_operator.py` | `K` is symmetric and `-K` is positive definite, so CG is valid; and `K` omits `dR/dF` |
+| `test_material_model.py` | the Poisson ratio does not control compressibility: `nu_eff = 0`, `E_eff = E/(1+nu)` |
+| `test_degeneracy.py` | force error against element aspect ratio, with the crossover where an element stops carrying physics |
+| `test_cantilever.py` | deflection under self-weight converges to Euler-Bernoulli, so `E` is calibrated |
+
+Measurements and their interpretation are written up in
+`thesis-report/findings_fem_verification.md`. For the tables rather than
+pass/fail, run `python My_tests/verify_fem.py`.
+
+## Two conventions worth knowing before editing
+
+**Tolerances are relative, never absolute.** Every bound is a fraction of the
+largest nodal force the same mesh produces under a 1% uniform stretch. An
+absolute force bound would depend on `mu`, on mesh size and on element volume,
+and would silently become meaningless when any of those changed.
+
+**Some tests assert a defect on purpose.** `test_jacobian_omits_the_rotation_derivative`
+and the `test_material_model` tests encode behaviour that is wrong but known and
+documented. If someone adds the volumetric term or the rotation derivative,
+those tests are *supposed* to fail, as a prompt to update the thesis text that
+depends on them. Each says so in its docstring.
+
+## Why the cantilever does not use `step()`
+
+It cannot reach a static equilibrium in reasonable time. Measured: 4,000 steps
+at `dt=0.05` reached 54% of the converged deflection and was still creeping,
+because the solver's Jacobian drops `dR/dF` and bending is rotation-dominated.
+At `dt=0.5` with `cg_iters=400` the integrator diverges outright on a clean
+480-element beam. The test therefore solves the true nonlinear equilibrium in
+float64 with `K` used only as a preconditioner.
+
+Float64 is also required, not a convenience: at equilibrium the nodal elastic
+terms are ~600x the nodal weight they must cancel to, so float32 noise exceeds
+the load being balanced. The float64 reference is validated against the GPU
+kernel to float32 roundoff in `test_patch_test.py`, which is what licenses
+using it.

@@ -527,6 +527,22 @@ class SpringMassMethod(SimulationMethod):
 # FEMMethod
 # ---------------------------------------------------------------------------
 
+# Default stiffness, chosen so the stated parameters describe the material that
+# is actually simulated.
+#
+# The defaults used to be young_modulus=5e4 with poisson_ratio=0.4, but with no
+# volumetric term only mu = E/(2(1+nu)) enters, so the realised material was
+# E = 3.5714e4 with nu = 0 -- 29% softer than advertised, with no Poisson effect
+# at all. Since 5e4/(2*1.4) == 3.5714285714285717e4/2 == 17857.14, the pair below
+# produces a BIT-IDENTICAL simulation to the old one while being true: nothing
+# measured with the old defaults needs re-running.
+#
+# Raising poisson_ratio again is only meaningful alongside volumetric=True; see
+# the params table and thesis-report/findings_fem_verification.md for the
+# locking cost of doing so.
+_DEFAULT_YOUNG_MODULUS = 3.5714285714285717e4   # == 5e4 / 1.4
+
+
 class FEMMethod(SimulationMethod):
     """
     Taichi GPU corotational FEM backend.
@@ -536,8 +552,30 @@ class FEMMethod(SimulationMethod):
 
     params keys (all optional, defaults shown)
     ------------------------------------------
-    young_modulus  : float = 5e4    stiffness in Pa
-    poisson_ratio  : float = 0.4    material compressibility (0 = incompressible limit)
+    young_modulus  : float = 3.5714e4  stiffness in Pa. With the default
+                                    poisson_ratio=0 this IS the realised modulus.
+                                    If you raise poisson_ratio without also
+                                    setting volumetric=True, the realised modulus
+                                    becomes young_modulus/(1+poisson_ratio).
+    poisson_ratio  : float = 0.0    Poisson ratio. 0 = no Poisson effect, 0.5 = the
+                                    incompressible limit. WITH volumetric=False
+                                    (the default) this does NOT control
+                                    compressibility: the stress has no volumetric
+                                    term, so the realised Poisson ratio is 0 for
+                                    any value here and this parameter only
+                                    rescales stiffness via mu = E/(2(1+nu)).
+                                    The default is 0 so that the stated
+                                    parameters match the simulated material;
+                                    see the note below the table.
+    volumetric     : bool  = False  add the lambda term so (young_modulus,
+                                    poisson_ratio) are realised as requested.
+                                    Off by default: existing results were all
+                                    measured without it, and linear tetrahedra
+                                    lock volumetrically as the Poisson ratio
+                                    approaches 0.5, so a tissue-like value will
+                                    stiffen the mesh artificially. Call
+                                    `method._simulator.effective_constants()` to
+                                    see what you are actually simulating.
     density        : float = 1000.0 kg/m³ (distributed by tet volume)
     damping        : float = 1.0    velocity damping per second
     gravity        : list  = [0,0,0]
@@ -552,6 +590,18 @@ class FEMMethod(SimulationMethod):
                                            from the FEM (0 = keep all tets). Set to 1e-5
                                            to suppress force explosions from near-degenerate
                                            tets created when the plane nearly grazes a vertex.
+
+    Note on the material defaults
+    -----------------------------
+    The defaults were young_modulus=5e4, poisson_ratio=0.4 until 2026-10-30.
+    Because the stress has no volumetric term, only mu = E/(2(1+nu)) ever
+    entered, so that pair actually simulated E=3.5714e4 with nu=0. The current
+    defaults state that material directly and give a bit-identical simulation
+    (same mu to the last digit), so earlier measurements remain valid.
+
+    Verified by `tests/`, which measures the realised constants rather than
+    trusting them. `self._simulator.effective_constants()` reports them at
+    runtime, and setup prints them.
     """
 
     def __init__(self, **overrides):
@@ -632,12 +682,31 @@ class FEMMethod(SimulationMethod):
             vertices      = tet_mesh.vertices,
             tetrahedra    = tet_mesh.tetrahedra,
             fixed_mask    = fixed_mask,
-            young_modulus = float(self._params.get('young_modulus', 5e4)),
-            poisson_ratio = float(self._params.get('poisson_ratio', 0.4)),
+            young_modulus = float(self._params.get('young_modulus',
+                                                   _DEFAULT_YOUNG_MODULUS)),
+            poisson_ratio = float(self._params.get('poisson_ratio', 0.0)),
             density       = float(self._params.get('density', 1000.0)),
             gravity       = gravity,
             damping       = float(self._params.get('damping', 1.0)),
+            volumetric    = bool(self._params.get('volumetric', False)),
         )
+
+        # Say out loud what material is actually being simulated. Without the
+        # volumetric term the Poisson ratio is inert and the modulus is softer
+        # than requested, which is invisible in the output and was missed for
+        # months; a one-line report at setup makes it impossible to miss again.
+        _eff = self._simulator.effective_constants()
+        _req_nu = float(self._params.get('poisson_ratio', 0.0))
+        if not _eff['volumetric'] and _req_nu != 0.0:
+            print('[FEM] material: requested E=%.4g nu=%.3g, REALISED E=%.4g nu=0 '
+                  '(no volumetric term; pass volumetric=True to honour nu)'
+                  % (float(self._params.get('young_modulus',
+                                            _DEFAULT_YOUNG_MODULUS)), _req_nu,
+                     _eff['young_modulus']))
+        else:
+            print('[FEM] material: E=%.4g nu=%.3g mu=%.4g (volumetric=%s)'
+                  % (_eff['young_modulus'], _eff['poisson_ratio'],
+                     _eff['mu'], _eff['volumetric']))
         self._pristine_n_orig   = len(tet_mesh.vertices)
         self._pristine_positions = tet_mesh.vertices.astype(np.float32).copy()
 

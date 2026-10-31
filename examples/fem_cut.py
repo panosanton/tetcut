@@ -104,6 +104,41 @@ def main():
                         help='Debug: trace every force-manip site and report the '
                              'FIRST one each frame that makes forces/velocities/'
                              'positions go bad (sniffed from argv at import).')
+    # UNFINISHED -- kept for A/B comparison only, do not enable for real runs.
+    #
+    # Sets min_active_tets=2, which slaves vertices held by fewer than two
+    # active tets, as sliver-only orphans already are. It does fix the artifact
+    # it targets: a vertex held by a single active tet can rotate rigidly about
+    # that tet's anchored edge at zero elastic cost (corotational FEM has no
+    # stiffness against rigid rotation), and sinks about 8 mm into an old wound.
+    #
+    # Why it is off: pinning a vertex that STILL OWNS an active tet leaves that
+    # tet's elastic force unbalanced, and a kinematic constraint always wins, so
+    # the reaction is pumped into free neighbours every frame. Measured: pinned
+    # orphan v48163 carrying |F|=288 on a mass of 2.6e-3 with a free tet-mate at
+    # |v|=2.31, dragging whole islands away (fork commits 6d3a6dc, 6f0f368).
+    #
+    # The remaining sink is real but INVISIBLE -- what made the wound look wrong
+    # was needle-face normals, fixed separately. Independently corroborated by
+    # the element-shape sweep in the verification suite: at the aspect ratio of
+    # real needle faces the force error is 1.0e-3 of a 1% strain.
+    #
+    # What would finish it, and has never been tried: replace the hard
+    # constraint with soft coupling -- leave the vertex free and add a stiff
+    # bilateral spring to its master inside the implicit system. A penalty
+    # coupling cannot inject unbalanced force, since it acts equally and
+    # oppositely on both vertices. See thesis-report/TODO.md (TODO-HINGE) for
+    # the full proposal and the cheap validation experiment.
+    parser.add_argument('--hinge-fix', dest='hinge_fix', action='store_true',
+                        default=False,
+                        help='UNFINISHED, off by default and not recommended: '
+                             'slave under-determined (hinge) verts via '
+                             'min_active_tets=2. Removes an invisible ~8 mm '
+                             'wound sink but drags whole islands away, because '
+                             'pinning a vert that still owns an active tet '
+                             'injects the unbalanced force of that tet. '
+                             'Kept for '
+                             'A/B only; see thesis-report/TODO.md TODO-HINGE.')
     parser.add_argument('--cg_iters', type=int, default=20,
                         help='CG solver iterations (default: 20; increase for larger/stiffer meshes)')
     parser.add_argument('--tet_scale', type=float, default=1.0,
@@ -260,6 +295,7 @@ def main():
                                           debug_show_dropped=args.debug_show_dropped,
                                           trace_orphan_id=args.trace_orphan,
                                           flat_old_wound=args.flat_old_wound,
+                                          min_active_tets=(2 if args.hinge_fix else 1),
                                           island_reattach=not args.no_island_reattach),
     )
     # FEM material params — passed through to FEMMethod.initialize() via _sim_params

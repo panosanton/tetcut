@@ -11,3 +11,6 @@ dist/
 *.log
 scaling.csv
 scaling.json
+
+# Captured frames are build products: regenerate with tools/capture_figures.py
+tools/captures/

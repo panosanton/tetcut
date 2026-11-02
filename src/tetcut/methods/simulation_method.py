@@ -647,6 +647,12 @@ class FEMMethod(SimulationMethod):
         # Flat-shade a previous cut's wound after a bake, keeping the rim crease
         # that would otherwise smooth out. Render-only. Off by default.
         self._flat_old_wound = bool(overrides.get('flat_old_wound', False))
+        # Drop needle faces (aspect ratio > 10) from normal accumulation. ON by
+        # default: a needle's normal is set by its shortest edge and swings tens
+        # of degrees under sub-millimetre vertex noise, which reads as a crater
+        # on an old wound. Set False only to REPRODUCE that artefact for a
+        # figure -- see tools/capture_figures.py.
+        self._needle_normal_fix = bool(overrides.get('needle_normal_fix', True))
         self._pristine_tets       = None   # (n_tets, 4) pre-cut tet array; input to per-frame split
         self._pristine_n_orig     = None   # pristine vertex count (never changes after initialize)
         self._carried_surf_set    = None   # visible-surface triples snapshotted at bake; overrides orig_surf_set for the next cut (carried-surface path only)

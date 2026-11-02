@@ -694,8 +694,10 @@ class TaichiSimulationSystem(System):
                         _e = np.stack([np.linalg.norm(_p1 - _p0, axis=1),
                                        np.linalg.norm(_p2 - _p1, axis=1),
                                        np.linalg.norm(_p0 - _p2, axis=1)], axis=1)
-                        _needle = _e.max(axis=1) > 10.0 * np.maximum(_e.min(axis=1), 1e-9)
-                        _fn[_needle] = 0.0
+                        if getattr(comp.method, '_needle_normal_fix', True):
+                            _needle = (_e.max(axis=1)
+                                       > 10.0 * np.maximum(_e.min(axis=1), 1e-9))
+                            _fn[_needle] = 0.0
                         _ref = (new_normals[_sf[:, 0]] + new_normals[_sf[:, 1]]
                                 + new_normals[_sf[:, 2]])
                         _flip = np.einsum('ij,ij->i', _fn, _ref) < 0.0

@@ -185,6 +185,25 @@ def main():
                         action='store_false', default=True,
                         help='Let a previous wound smooth out after a bake (revert the '
                              'flat-shaded rim crease). Render-only.')
+    # Reproduce the needle-normal artefact (the "crater" on an old wound) by
+    # letting needle faces back into the normal accumulation. Render-only, and
+    # only useful for producing the before/after figure.
+    parser.add_argument('--no-needle-normal-fix', dest='needle_normal_fix',
+                        action='store_false', default=True,
+                        help='Let needle faces (aspect > 10) contribute to '
+                             'vertex normals again, reproducing the crater '
+                             'artefact on an old wound. Render-only; for '
+                             'figure capture, not for normal use.')
+    # Frame the whole mesh instead of using the default close-in camera. The
+    # default sits at z=5, which is inside a mesh whose diagonal is ~13 units,
+    # so it is unusable for figures. Distance is computed from the bounds and
+    # the field of view, so it works for any mesh.
+    parser.add_argument('--frame-camera', dest='frame_camera',
+                        action='store_true', default=False,
+                        help='Place the camera to frame the whole mesh '
+                             '(computed from its bounding box). Use for '
+                             'screenshots; the default camera is tuned for '
+                             'interactive work.')
     args = parser.parse_args()
 
     mesh_name    = args.mesh
@@ -295,6 +314,7 @@ def main():
                                           debug_show_dropped=args.debug_show_dropped,
                                           trace_orphan_id=args.trace_orphan,
                                           flat_old_wound=args.flat_old_wound,
+                                          needle_normal_fix=args.needle_normal_fix,
                                           min_active_tets=(2 if args.hinge_fix else 1),
                                           island_reattach=not args.no_island_reattach),
     )
@@ -343,7 +363,22 @@ def main():
     scene.add_component(light, LightComponent(glm.vec3(1.0, 1.0, 1.0), 0.75))
 
     scene.add_component(camera, InfoComponent('camera'))
-    scene.add_component(camera, TransformComponent(glm.vec3(0, 0, 5), glm.vec3(0, 0, 0), glm.vec3(1, 1, 1)))
+    _cam_pos = glm.vec3(0, 0, 5)
+    if args.frame_camera:
+        # Distance that fits the bounding sphere in the vertical field of view,
+        # with a margin so the mesh does not touch the frame edge.
+        _v = np.asarray(tet_mesh.vertices, dtype=np.float64)
+        _lo, _hi = _v.min(axis=0), _v.max(axis=0)
+        _centre = 0.5 * (_lo + _hi)
+        _radius = 0.5 * float(np.linalg.norm(_hi - _lo))
+        _fov_rad = np.radians(45.0)
+        _dist = (_radius / np.tan(0.5 * _fov_rad)) * 1.35
+        _cam_pos = glm.vec3(float(_centre[0]), float(_centre[1]),
+                            float(_centre[2] + _dist))
+        print(f"[Camera] framing mesh: centre=({_centre[0]:.2f}, "
+              f"{_centre[1]:.2f}, {_centre[2]:.2f}) radius={_radius:.2f} "
+              f"-> distance={_dist:.2f}")
+    scene.add_component(camera, TransformComponent(_cam_pos, glm.vec3(0, 0, 0), glm.vec3(1, 1, 1)))
     scene.add_component(camera, LinkComponent(root))
     scene.add_component(camera, CameraComponent(45, 1.778, 0.1, 1000, 1.2, CameraComponent.Type.PERSPECTIVE))
     scene.add_component(camera, CameraControllerComponent())

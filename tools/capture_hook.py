@@ -149,7 +149,7 @@ def _build_shots(mode):
 
     if mode == 'multicut':
         return [
-            ('01_after_cut%d' % n,
+            ('%02d_after_cut%d' % (n, n),
              (lambda k: (lambda c: _STATE['finished'] >= k
                          and _STATE['settle'] > SETTLE_FRAMES))(n))
             for n in (1, 2, 3)
@@ -161,6 +161,34 @@ def _build_shots(mode):
         ('01_old_wound', lambda c: _STATE['finished'] >= 2
                                    and _STATE['settle'] > SETTLE_FRAMES + 30),
     ]
+
+
+def _hold_auto_cut(comp):
+    """Delay the next automatic cut until the current one has been settled and
+    photographed.
+
+    The example schedules the next cut a random 0 to ``auto_cut_max_delay``
+    frames after the previous one finishes, and that maximum is 40. A shot
+    that waits ``SETTLE_FRAMES`` (90) for the mesh to settle would therefore
+    never fire before the next cut started, and every per-cut shot in the
+    multi-cut figure would be recorded as missed.
+
+    Rather than change the example's schedule, hold its countdown: while a cut
+    has finished and its settling window is still open, keep the wait counter
+    from reaching zero. This only postpones the next cut; it does not alter
+    what any cut does.
+    """
+    st = _STATE
+    if st['finished'] < 1 or getattr(comp, 'blade_is_active', False):
+        return
+    if st['settle'] > SETTLE_FRAMES + 30:
+        return                      # window has closed; let the next cut go
+    if any(not taken for _n, _p, taken in st['shots']):
+        try:
+            if getattr(comp, '_auto_phase', None) == 'wait':
+                comp._auto_wait = max(int(getattr(comp, '_auto_wait', 0)), 2)
+        except Exception:
+            pass
 
 
 def _pace_blade(comp):
@@ -297,6 +325,7 @@ def _tick(self):
         break
 
     _pace_blade(comp)
+    _hold_auto_cut(comp)
 
     if all(t for _n, _p, t in st['shots']):
         st['done'] = True

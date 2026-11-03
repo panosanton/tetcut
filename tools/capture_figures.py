@@ -55,25 +55,35 @@ _DEBUG_COLORS = [False]   # set from the command line in main()
 # Each entry: (figure number, shot name, extra flags, what the shot is for).
 # "failures" is several separate runs because each needs a different fix
 # disabled, and a fix cannot be toggled mid-run.
+# Figure 10 is a controlled A/B, not a gallery. Each entry is one run; the
+# ONLY difference between them is the flag, so the pair isolates one variable.
+#
+# A four-panel gallery was attempted first and abandoned on measurement: of the
+# other artefacts, disabling island reattachment and reverting the bake path
+# gave images 99.19% identical to each other, and the first had exactly the
+# same mesh pixel count and topmost row as a run with no flags at all. Those
+# failures are real -- Chapter 7 documents them -- but they are not visible
+# from a whole-mesh view after three cuts, and a panel nobody can read is
+# worse than no panel.
 FAILURE_RUNS = [
-    ('dragged-island', ['--hinge-fix'],
-     'Constraining under-determined vertices drags whole pieces away '
-     '(Section 7.4). The withdrawn fix.'),
-    ('flying-piece', ['--no-island-reattach'],
-     'A cluster bridged to the body only through deactivated elements becomes '
-     'mechanically severed and drifts off (Section 7.6).'),
-    ('old-wound-holes', ['--carried-sliver-bake'],
-     'The abandoned carried-surface bake double-emits the previous wound, '
-     'which reads as holes under backface culling (Section 4.6).'),
+    ('a_constraint-off', [],
+     'Control. The delivered configuration: under-determined vertices are NOT '
+     'constrained. Three cuts, settled. Should be cleanly cut with nothing '
+     'stretched.'),
+    ('b_constraint-on', ['--hinge-fix'],
+     'The WITHDRAWN fix re-enabled. Constraining vertices that still own an '
+     'active element pumps that element\'s unbalanced force into its '
+     'neighbours every frame; over a long settle a cluster drifts far enough '
+     'to stretch its inert faces off the top of the frame (Section 7.4).'),
 ]
 
 MODES = {
     'progressive': 'Figure 5: four frames across one cut, from before the '
                    'blade enters to fully separated.',
     'multicut':    'Figure 6: the mesh after each of three successive cuts.',
-    'failures':    'Figure 10: the failure gallery. Runs the example %d times, '
-                   'each with one fix disabled, three cuts each and a long '
-                   'settle so drift becomes visible. Slow: minutes per run.' % len(FAILURE_RUNS),
+    'failures':    'Figure 10: controlled A/B of the withdrawn under-determined-'
+                   'vertex constraint. Runs the example %d times, identical '
+                   'except for that one flag. Slow: minutes per run.' % len(FAILURE_RUNS),
 }
 
 
@@ -146,7 +156,7 @@ def main():
         print('Modes:')
         for k in sorted(MODES):
             print('  %-12s %s' % (k, MODES[k]))
-        print('\nThe failure gallery runs these, one at a time:')
+        print('\nFigure 10 runs these, one at a time:')
         for name, flags, why in FAILURE_RUNS:
             print('  %-16s %-26s %s' % (name, ' '.join(flags), why))
         return 0

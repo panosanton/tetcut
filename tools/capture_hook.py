@@ -3,8 +3,23 @@ Frame capture hook. Installed by tools/capture_figures.py; not useful alone.
 
 Wraps ``Application.end_frame`` from outside, which runs after the renderer has
 drawn and before glfw swaps buffers, so the back buffer holds the finished
-frame and ``glReadPixels`` returns a clean image. pyGandalf itself is not
-modified.
+frame and ``glReadPixels`` returns a clean image. pyGandalf is not modified.
+
+Two things here are less obvious than they look, and both cost a wasted capture
+run before they were understood.
+
+**The blade is paced by this hook, not by wall-clock time.** The simulator
+advances the cut with ``blade_travel += blade_speed * dt``, where ``dt`` is the
+real frame time. The frame that performs cut setup takes over a second, so the
+blade jumps most of the way across the mesh in a single step and there are no
+intermediate frames to photograph. For capture the hook zeroes ``blade_speed``
+and advances ``blade_travel`` by a fixed fraction of the sweep each frame, so
+the sweep always takes ``PACE_FRAMES`` frames regardless of how slow a frame
+was. This changes only the pacing of the cut, not its path or its result.
+
+**A cut is finished when the blade stops, not when the cut index changes.**
+``method._cut_index`` is incremented at cut SETUP, so it reports cuts started.
+Completion is detected here as the falling edge of ``blade_is_active``.
 
 Configuration arrives by environment variable, because the example is started
 as a subprocess:
@@ -19,112 +34,182 @@ import pathlib
 
 import numpy as np
 
-WARMUP_FRAMES = 10      # let the scene render before any shot;
-                        # must be shorter than the delay before
-                        # the first automatic cut
+WARMUP_FRAMES = 10     # let the scene render before any shot; must be shorter
+                       # than the delay before the first automatic cut
+PACE_FRAMES = 150      # frames the hook stretches each blade sweep over
+SETTLE_FRAMES = 90     # frames after a cut finishes before it counts as settled
 
 _STATE = {
     'dir': None, 'mode': None, 'prefix': None, 'cuts': 1,
-    'shots': [],          # [(name, predicate, taken?)]
+    'shots': [],           # [(name, predicate, taken?)]
     'frame': 0,
     'size': None,
-    'last_cut_index': 0,
+    'finished': 0,         # cuts whose blade has STOPPED
+    'was_active': False,
     'settle': 0,
-    'done': False,
+    'span': None,          # travel distance of the current sweep
+    'range': None,         # (lo, hi) of the sweep, frozen per cut
+    'paced': False,
     'missed': [],
     'capped': False,
+    'done': False,
+    'comp': None,
 }
 
 
-# ----------------------------------------------------------------------
-# finding the simulation component
-# ----------------------------------------------------------------------
-
 def _component():
-    """The live TaichiSimulationComponent, recorded when it was constructed.
-
-    Deliberately not found by searching the scene: pyGandalf's component
-    storage is keyed by entity and has no "give me every component of this
-    type" accessor, and the shape of that storage is an internal detail. The
-    component records itself instead, which cannot drift.
-    """
+    """The live component, recorded when it was constructed. Deliberately not
+    found by searching the scene: pyGandalf has no "every component of this
+    type" accessor and its storage layout is an internal detail."""
     return _STATE.get('comp')
 
 
-def _progress(comp):
-    """Fraction of the current cut's blade travel completed, 0.0 to 1.0."""
+def _travel_range(comp):
+    """(lo, hi) travel distances spanned by the WHOLE current cut, or None.
+
+    Taken from the element split schedule, which is built once at cut setup
+    and covers every crossing element, so it describes the entire sweep and
+    does not move. Cached for the duration of a sweep, so the denominator is
+    fixed; a moving denominator made reported progress wobble.
+
+    The two obvious-looking alternatives are both wrong, and each cost a
+    broken capture run:
+
+    * ``_wound_faces_by_dist`` holds only the faces revealed SO FAR, so early
+      in a cut its range is nearly degenerate. It gave a span of 0.039 on the
+      bunny, which made "25% of the sweep" a sliver of the real cut and made
+      the paced increment so small that the blade appeared frozen.
+    * ``_seam_pairs`` is EMPTY at setup in the progressive path, which is
+      precisely why the simulator itself falls back to the split schedule when
+      deciding where to start the blade.
+    """
+    cached = _STATE.get('range')
+    if cached is not None:
+        return cached
+
+    rng = None
     try:
-        wfd = getattr(comp, '_wound_faces_by_dist', None)
-        if not wfd:
-            return 0.0
-        total = float(wfd[-1][0])
-        if total <= 0.0:
-            return 1.0
-        return min(1.0, float(comp.blade_travel) / total)
+        m = getattr(comp, 'method', None)
+        sched = getattr(m, '_split_schedule', None)
+        mask = getattr(m, '_crossing_mask', None)
+        if sched is not None and mask is not None and bool(mask.any()):
+            d = sched[mask]
+            rng = (float(d.min()), float(d.max()))
+    except Exception:
+        rng = None
+
+    if rng is None:
+        try:
+            pairs = getattr(comp, '_seam_pairs', None)
+            if pairs:
+                ds = [float(p['travel_dist']) for p in pairs]
+                rng = (min(ds), max(ds))
+        except Exception:
+            rng = None
+
+    if rng is not None and rng[1] - rng[0] > 1e-9:
+        _STATE['range'] = rng
+    return rng
+
+
+def _progress(comp):
+    """Fraction of the current blade sweep completed, 0.0 to 1.0.
+
+    Normalised over the FULL range. ``blade_travel`` starts at
+    ``min(travel_dist) - 1e-3`` and the distances are signed projections along
+    the blade direction, so they are often all negative; dividing by the
+    maximum alone gives a ratio of two negatives, which for a range of -10 to
+    -2 reads 5.0 on the first frame and clamps to "complete".
+    """
+    rng = _travel_range(comp)
+    if rng is None:
+        return 0.0
+    lo, hi = rng
+    span = hi - lo
+    if span <= 1e-12:
+        return 1.0
+    try:
+        return max(0.0, min(1.0, (float(comp.blade_travel) - lo) / span))
     except Exception:
         return 0.0
 
 
-def _cut_index(comp):
-    return int(getattr(getattr(comp, 'method', None), '_cut_index', 0) or 0)
-
-
-# ----------------------------------------------------------------------
-# shot schedules
-# ----------------------------------------------------------------------
-
 def _build_shots(mode):
-    """Each shot is (name, predicate(comp) -> bool). Predicates are checked in
-    order and each fires once."""
+    """(name, predicate) pairs, checked in order; each fires once."""
 
     if mode == 'progressive':
         return [
-            ('01_before',   lambda c: not c.blade_is_active and _cut_index(c) == 0),
-            ('02_entering', lambda c: c.blade_is_active and _progress(c) >= 0.30),
-            ('03_halfway',  lambda c: c.blade_is_active and _progress(c) >= 0.65),
-            ('04_separated', lambda c: _cut_index(c) >= 1
-                                       and _STATE['settle'] > 90),
+            ('01_before',    lambda c: not c.blade_is_active
+                                       and _STATE['finished'] == 0),
+            ('02_quarter',   lambda c: c.blade_is_active and _progress(c) >= 0.25),
+            ('03_half',      lambda c: c.blade_is_active and _progress(c) >= 0.55),
+            ('04_separated', lambda c: _STATE['finished'] >= 1
+                                       and _STATE['settle'] > SETTLE_FRAMES),
         ]
 
     if mode == 'multicut':
         return [
-            ('01_after_cut1', lambda c: _cut_index(c) >= 1 and _STATE['settle'] > 90),
-            ('02_after_cut2', lambda c: _cut_index(c) >= 2 and _STATE['settle'] > 90),
-            ('03_after_cut3', lambda c: _cut_index(c) >= 3 and _STATE['settle'] > 90),
+            ('01_after_cut%d' % n,
+             (lambda k: (lambda c: _STATE['finished'] >= k
+                         and _STATE['settle'] > SETTLE_FRAMES))(n))
+            for n in (1, 2, 3)
         ]
 
-    # shading and failures: the artefact lives on the FIRST cut's wound, which
-    # only becomes an old wound once the second cut has baked it.
+    # shading and failures: the artefact is on the FIRST cut's wound, which
+    # only becomes an old wound once a second cut has baked it.
     return [
-        ('01_old_wound', lambda c: _cut_index(c) >= 2 and _STATE['settle'] > 120),
+        ('01_old_wound', lambda c: _STATE['finished'] >= 2
+                                   and _STATE['settle'] > SETTLE_FRAMES + 30),
     ]
 
 
-# ----------------------------------------------------------------------
-# the capture itself
-# ----------------------------------------------------------------------
+def _pace_blade(comp):
+    """Advance the blade a fixed fraction of its sweep per frame.
+
+    Takes over from wall-clock pacing, which is unusable for capture because
+    the cut-setup frame is over a second long and the blade would cross most
+    of the mesh in it.
+    """
+    st = _STATE
+    if not getattr(comp, 'blade_is_active', False):
+        st['span'] = None
+        st['paced'] = False
+        st['range'] = None          # next cut measures its own sweep
+        return
+
+    if not st['paced']:
+        rng = _travel_range(comp)
+        if rng is None:
+            return
+        st['span'] = rng[1] - rng[0]
+        st['paced'] = True
+        try:
+            comp.blade_speed = 0.0        # stop wall-clock advancement
+        except Exception:
+            pass
+        print('[capture] pacing this sweep over %d frames (span %.3f). '
+              'On a large mesh this takes a minute or two and the early '
+              'frames change little -- it is not stuck.'
+              % (PACE_FRAMES, st['span']), flush=True)
+
+    if st['span']:
+        try:
+            comp.blade_travel += st['span'] / float(PACE_FRAMES)
+        except Exception:
+            pass
+
 
 def _grab(path):
     from OpenGL import GL
-    try:
-        from pyGandalf.core.application import Application
-        win = Application().get_window()
-        w, h = int(win.width), int(win.height)
-    except Exception:
-        w, h = _STATE['size'] or (1280, 720)
-
+    w, h = _STATE['size'] or (1280, 720)
     GL.glReadBuffer(GL.GL_BACK)
     GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
     raw = GL.glReadPixels(0, 0, w, h, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
-    img = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
-    img = np.flipud(img)            # OpenGL origin is bottom-left
-
+    img = np.flipud(np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3))
     try:
         from PIL import Image
         Image.fromarray(img).save(path)
     except ImportError:
-        # No Pillow: write a PPM, which any image tool and LaTeX's graphicx
-        # (after conversion) can read. Better than losing the capture.
         path = pathlib.Path(str(path).replace('.png', '.ppm'))
         with open(path, 'wb') as f:
             f.write(b'P6\n%d %d\n255\n' % (w, h))
@@ -135,22 +220,19 @@ def _grab(path):
 def _tick(self):
     st = _STATE
     st['frame'] += 1
-    if st['done']:
+    if st['done'] or st['frame'] < WARMUP_FRAMES:
         return
 
-    if st['frame'] < WARMUP_FRAMES:
-        return
     comp = _component()
     if comp is None:
         if st['frame'] % 120 == 0:
             print('[capture] waiting for the simulation component...', flush=True)
         return
 
-    if not st.get('capped'):
+    if not st['capped']:
         st['capped'] = True
         try:
-            want = int(st['cuts'])
-            have = int(getattr(comp, 'auto_cut_num', want))
+            want, have = int(st['cuts']), int(getattr(comp, 'auto_cut_num', 1))
             if have > want:
                 comp.auto_cut_num = want
                 print('[capture] limiting this run to %d cut(s) (was %d)'
@@ -162,19 +244,24 @@ def _tick(self):
         try:
             from pyGandalf.core.application import Application
             win = Application().get_window()
-            st['size'] = (win.width, win.height)
-            print('[capture] window %dx%d' % st['size'], flush=True)
+            st['size'] = (int(win.width), int(win.height))
         except Exception:
             st['size'] = (1280, 720)
+        print('[capture] window %dx%d' % st['size'], flush=True)
 
-    # count frames since the last cut completed, so "settled" means something
-    ci = _cut_index(comp)
-    if ci != st['last_cut_index']:
-        st['last_cut_index'] = ci
+    # A cut is finished when the blade STOPS. method._cut_index counts cuts
+    # STARTED -- it is incremented at setup -- so it cannot be used here.
+    active = bool(getattr(comp, 'blade_is_active', False))
+    if st['was_active'] and not active:
+        st['finished'] += 1
         st['settle'] = 0
-        print('[capture] cut %d complete, settling' % ci, flush=True)
-    elif not comp.blade_is_active:
+        print('[capture] cut %d finished, settling' % st['finished'], flush=True)
+    elif not active:
         st['settle'] += 1
+    st['was_active'] = active
+
+    if active and st['frame'] % 30 == 0:
+        print('[capture] sweeping: %.0f%%' % (100 * _progress(comp)), flush=True)
 
     for i, (name, pred, taken) in enumerate(st['shots']):
         if taken:
@@ -184,9 +271,7 @@ def _tick(self):
         except Exception:
             ready = False
         if not ready:
-            # Shots are ordered, but a moment that has already passed must not
-            # block the rest: if a LATER shot is already due, record this one
-            # as missed and carry on.
+            # A moment that has already passed must not block the rest.
             later_due = False
             for _n2, p2, t2 in st['shots'][i + 1:]:
                 if t2:
@@ -204,13 +289,14 @@ def _tick(self):
             print('[capture] MISSED %s (its moment had passed); continuing'
                   % name, flush=True)
             continue
-        path = pathlib.Path(st['dir']) / ('%s_%s.png' % (st['prefix'], name))
-        written = _grab(path)
+        written = _grab(pathlib.Path(st['dir']) / ('%s_%s.png' % (st['prefix'], name)))
         st['shots'][i] = (name, pred, True)
-        print('[capture] %s  (cut %d, blade %.0f%%, frame %d)'
-              % (written.name, ci, 100 * _progress(comp), st['frame']),
+        print('[capture] %s  (cuts finished %d, sweep %.0f%%, frame %d)'
+              % (written.name, st['finished'], 100 * _progress(comp), st['frame']),
               flush=True)
-        break               # one shot per frame
+        break
+
+    _pace_blade(comp)
 
     if all(t for _n, _p, t in st['shots']):
         st['done'] = True
@@ -223,38 +309,34 @@ def _tick(self):
         try:
             import glfw
             from pyGandalf.core.application import Application
-            _w = Application().get_window()
-            _h = getattr(_w, 'handle', None) or _w.get_handle()
-            glfw.set_window_should_close(_h, True)
+            w = Application().get_window()
+            glfw.set_window_should_close(
+                getattr(w, 'handle', None) or w.get_handle(), True)
         except Exception:
             pass
 
 
 def install():
-    """Patch Application.end_frame to capture after each rendered frame, and
-    have the simulation component record itself when it is constructed."""
+    """Patch Application.end_frame, and have the component record itself."""
     from pyGandalf.core.application import Application
     from tetcut.render.simulation_system import TaichiSimulationComponent
-
-    _STATE['cuts'] = int(os.environ.get('TETCUT_CAPTURE_CUTS', '1'))
-
-    comp_init = TaichiSimulationComponent.__init__
-
-    def recording_init(self, *a, **kw):
-        comp_init(self, *a, **kw)
-        _STATE['comp'] = self
-        # auto_cut_num is assigned by the example AFTER this
-        # constructor returns, so it is capped in _tick instead.
-
-    TaichiSimulationComponent.__init__ = recording_init
 
     _STATE['dir'] = os.environ.get('TETCUT_CAPTURE_DIR', '.')
     _STATE['mode'] = os.environ.get('TETCUT_CAPTURE_MODE', 'progressive')
     _STATE['prefix'] = os.environ.get('TETCUT_CAPTURE_PREFIX', 'capture')
     _STATE['cuts'] = int(os.environ.get('TETCUT_CAPTURE_CUTS', '1'))
     _STATE['shots'] = [(n, p, False) for n, p in _build_shots(_STATE['mode'])]
-
     pathlib.Path(_STATE['dir']).mkdir(parents=True, exist_ok=True)
+
+    comp_init = TaichiSimulationComponent.__init__
+
+    def recording_init(self, *a, **kw):
+        comp_init(self, *a, **kw)
+        _STATE['comp'] = self
+        # auto_cut_num is assigned by the example AFTER this returns, so the
+        # cap is applied from the frame loop instead.
+
+    TaichiSimulationComponent.__init__ = recording_init
 
     original = Application.end_frame
 
@@ -262,7 +344,7 @@ def install():
         out = original(self, *a, **kw)
         try:
             _tick(self)
-        except Exception as exc:                 # never kill the run
+        except Exception as exc:              # never kill the run
             print('[capture] error: %r' % (exc,), flush=True)
         return out
 

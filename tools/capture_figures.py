@@ -1,15 +1,20 @@
 """
 Capture the thesis figures that need the application running.
 
-Four figures cannot be drawn or plotted: they are pictures of the simulator
-doing something. This harness runs the interactive example, drives the cuts
+Three figures cannot be drawn or plotted: they are pictures of the simulator
+doing something.
+
+(A fourth, a before/after pair for the wound-shading artefact, was dropped:
+capturing both halves and comparing them pixel by pixel gave 99.87% identical
+images, because the artefact is not visible from a whole-mesh view. The claim
+it illustrated is carried by measurement instead, and the
+--no-needle-normal-fix flag is kept so it stays checkable.) This harness runs the interactive example, drives the cuts
 automatically, and saves a PNG at each moment a figure needs, so the result is
 reproducible rather than depending on catching the right frame by hand.
 
     python tools/capture_figures.py --list
     python tools/capture_figures.py progressive
     python tools/capture_figures.py multicut
-    python tools/capture_figures.py shading
     python tools/capture_figures.py failures        # several runs, see below
     python tools/capture_figures.py all
 
@@ -51,10 +56,6 @@ _DEBUG_COLORS = [False]   # set from the command line in main()
 # "failures" is several separate runs because each needs a different fix
 # disabled, and a fix cannot be toggled mid-run.
 FAILURE_RUNS = [
-    ('crater', ['--no-needle-normal-fix'],
-     'Needle-face normals read as a crater on an old wound (Section 7.3). '
-     'Needs two cuts: the artefact is on the FIRST cut wound, seen after the '
-     'second cut has baked it.'),
     ('dragged-island', ['--hinge-fix'],
      'Constraining under-determined vertices drags whole pieces away '
      '(Section 7.4). The withdrawn fix.'),
@@ -70,10 +71,9 @@ MODES = {
     'progressive': 'Figure 5: four frames across one cut, from before the '
                    'blade enters to fully separated.',
     'multicut':    'Figure 6: the mesh after each of three successive cuts.',
-    'shading':     'Figure 11: an old wound with and without the '
-                   'needle-normal fix, for the before/after pair.',
     'failures':    'Figure 10: the failure gallery. Runs the example %d times, '
-                   'each with one fix disabled.' % len(FAILURE_RUNS),
+                   'each with one fix disabled, three cuts each and a long '
+                   'settle so drift becomes visible. Slow: minutes per run.' % len(FAILURE_RUNS),
 }
 
 
@@ -159,18 +159,13 @@ def main():
         if m == 'failures':
             for name, flags, _why in FAILURE_RUNS:
                 rc |= run('failures', flags, out, args.mesh,
-                          'fig10_%s' % name, cuts=2)
+                          'fig10_%s' % name, cuts=3)
         elif m == 'progressive':
             rc |= run('progressive', [], out, args.mesh,
                       'fig5_progressive', cuts=1)
         elif m == 'multicut':
             rc |= run('multicut', [], out, args.mesh,
                       'fig6_multicut', cuts=3)
-        elif m == 'shading':
-            rc |= run('shading', ['--no-needle-normal-fix'], out, args.mesh,
-                      'fig11_before', cuts=2)
-            rc |= run('shading', [], out, args.mesh,
-                      'fig11_after', cuts=2)
 
     print('\nDone. Images in %s' % out)
     print('Review them before using: a capture is only as good as the camera')

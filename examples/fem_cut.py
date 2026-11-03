@@ -372,7 +372,9 @@ def main():
         _centre = 0.5 * (_lo + _hi)
         _radius = 0.5 * float(np.linalg.norm(_hi - _lo))
         _fov_rad = np.radians(45.0)
-        _dist = (_radius / np.tan(0.5 * _fov_rad)) * 1.35
+        # 1.35 left the mesh filling only ~8% of the frame; the vertical
+        # field of view is the binding one, so a small margin suffices.
+        _dist = (_radius / np.tan(0.5 * _fov_rad)) * 1.05
         _cam_pos = glm.vec3(float(_centre[0]), float(_centre[1]),
                             float(_centre[2] + _dist))
         print(f"[Camera] framing mesh: centre=({_centre[0]:.2f}, "

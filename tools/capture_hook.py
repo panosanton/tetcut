@@ -25,7 +25,7 @@ Configuration arrives by environment variable, because the example is started
 as a subprocess:
 
     TETCUT_CAPTURE_DIR      where to write PNGs
-    TETCUT_CAPTURE_MODE     progressive | multicut | shading | failures
+    TETCUT_CAPTURE_MODE     progressive | multicut | failures
     TETCUT_CAPTURE_PREFIX   filename prefix, e.g. fig5_progressive
     TETCUT_CAPTURE_CUTS     how many cuts this run should wait for
 """
@@ -38,6 +38,9 @@ WARMUP_FRAMES = 10     # let the scene render before any shot; must be shorter
                        # than the delay before the first automatic cut
 PACE_FRAMES = 150      # frames the hook stretches each blade sweep over
 SETTLE_FRAMES = 90     # frames after a cut finishes before it counts as settled
+FAILURE_SETTLE = 900   # much longer: drift artefacts (a dragged island, a
+                       # severed piece) accumulate under a small steady force
+                       # and are invisible after only a few seconds
 
 _STATE = {
     'dir': None, 'mode': None, 'prefix': None, 'cuts': 1,
@@ -155,11 +158,11 @@ def _build_shots(mode):
             for n in (1, 2, 3)
         ]
 
-    # shading and failures: the artefact is on the FIRST cut's wound, which
-    # only becomes an old wound once a second cut has baked it.
+    # failures: the artefacts were originally seen at the THIRD cut, and the
+    # drift ones need a long settle before the displacement is visible.
     return [
-        ('01_old_wound', lambda c: _STATE['finished'] >= 2
-                                   and _STATE['settle'] > SETTLE_FRAMES + 30),
+        ('01_artefact', lambda c: _STATE['finished'] >= 3
+                                  and _STATE['settle'] > FAILURE_SETTLE),
     ]
 
 
@@ -181,7 +184,9 @@ def _hold_auto_cut(comp):
     st = _STATE
     if st['finished'] < 1 or getattr(comp, 'blade_is_active', False):
         return
-    if st['settle'] > SETTLE_FRAMES + 30:
+    limit = (FAILURE_SETTLE if _STATE['mode'] == 'failures'
+             else SETTLE_FRAMES) + 30
+    if st['settle'] > limit:
         return                      # window has closed; let the next cut go
     if any(not taken for _n, _p, taken in st['shots']):
         try:

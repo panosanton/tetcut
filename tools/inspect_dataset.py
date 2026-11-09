@@ -44,7 +44,7 @@ print(f"\nMax displacement  : {mag.max():.4f} m  (at frame {mag.max(1).argmax()}
 print(f"Mean final disp   : {mag[-1].mean():.4f} m")
 
 bp = d['blade_progress']
-print(f"\nBlade progress    : {bp[0]:.4f} → {bp[-1]:.4f}  "
+print(f"\nBlade progress    : {bp[0]:.4f} -> {bp[-1]:.4f}  "
       f"(first break at ~{bp[bp > bp[0]].min():.4f} if any)")
 
 n_broken = np.isfinite(d['spring_break_at']).sum()

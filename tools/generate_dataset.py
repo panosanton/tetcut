@@ -66,7 +66,7 @@ from tetcut.headless import HeadlessSim
 
 
 # ---------------------------------------------------------------------------
-# Simulation parameters — mirror test_random_cut.py exactly
+# Simulation parameters -- mirror test_random_cut.py exactly
 # ---------------------------------------------------------------------------
 SIM_PARAMS = dict(
     stiffness           = 200.0,
@@ -119,7 +119,7 @@ def generate_dataset(n_runs: int, output_dir: Path, seed: int | None = None):
     tet_mesh = build_tetrahedral('sphere_tet', models_path() / 'sphere.obj')
     print(f"  Vertices:   {len(tet_mesh.vertices):,}")
     print(f"  Tetrahedra: {len(tet_mesh.tetrahedra):,}")
-    print(f"Generating {n_runs} simulation runs → {output_dir}/")
+    print(f"Generating {n_runs} simulation runs -> {output_dir}/")
     print("=" * 60)
 
     saved      = 0
@@ -165,20 +165,20 @@ def generate_dataset(n_runs: int, output_dir: Path, seed: int | None = None):
         'seed':             seed,
         'sim_params':       SIM_PARAMS,
         'data_fields': {
-            'positions':       '(T, N, 3) float32 — vertex positions at each recorded frame',
-            'velocities':      '(T, N, 3) float32 — vertex velocities',
-            'blade_progress':  '(T,)      float32 — blade travel distance at each frame',
-            'edges':           '(E, 2)    int32   — spring connectivity',
-            'rest_lengths':    '(E,)      float32 — per-spring rest length',
-            'stiffnesses_max': '(E,)      float32 — initial stiffness (zero after breaking)',
-            'spring_break_at': '(E,)      float32 — blade_progress when broken (inf=never)',
-            'masses':          '(N,)      float32 — per-vertex mass',
-            'fixed':           '(N,)      int32   — 1=fixed, 0=free',
+            'positions':       '(T, N, 3) float32 -- vertex positions at each recorded frame',
+            'velocities':      '(T, N, 3) float32 -- vertex velocities',
+            'blade_progress':  '(T,)      float32 -- blade travel distance at each frame',
+            'edges':           '(E, 2)    int32   -- spring connectivity',
+            'rest_lengths':    '(E,)      float32 -- per-spring rest length',
+            'stiffnesses_max': '(E,)      float32 -- initial stiffness (zero after breaking)',
+            'spring_break_at': '(E,)      float32 -- blade_progress when broken (inf=never)',
+            'masses':          '(N,)      float32 -- per-vertex mass',
+            'fixed':           '(N,)      int32   -- 1=fixed, 0=free',
             'cut_normal':      '(3,)      float32',
             'cut_origin':      '(3,)      float32',
-            'n_orig':          'int — original vertex count before cut',
-            'n_phys':          'int — vertex count after cut',
-            'n_structural':    'int — structural spring count (cutting springs follow)',
+            'n_orig':          'int -- original vertex count before cut',
+            'n_phys':          'int -- vertex count after cut',
+            'n_structural':    'int -- structural spring count (cutting springs follow)',
         },
     }
     with open(output_dir / 'metadata.json', 'w') as f:

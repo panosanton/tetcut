@@ -48,6 +48,20 @@ import numpy as np
 # field goes bad (NaN/Inf or huge), isolating which op injects the explosion.
 _FORCE_TRACE = ('--force-trace' in sys.argv)
 
+# Corotational-tangent trace. Sniffed the same way, for the same reason.
+#
+# The corotational tangent carries no positive-definiteness guarantee, unlike
+# the rest-shape tangent it replaces. That matters more than it looks: _cg
+# computes alpha = rz / max(pAp, 1e-30), a guard written when pAp COULD NOT be
+# negative, so a negative pAp is not clamped to something small -- it is
+# clamped to 1e-30 and alpha becomes ~1e30. One indefinite iteration is enough
+# to send the whole mesh to NaN in a single frame.
+#
+# This reports, per step: whether the cached per-element data went non-finite
+# or huge, and whether pAp ever left the positive half-line. Those are the two
+# candidate causes and they produce different lines, so one run separates them.
+_TANGENT_TRACE = ('--tangent-trace' in sys.argv)
+
 
 @ti.data_oriented
 class _FEMSimulator:
@@ -68,6 +82,7 @@ class _FEMSimulator:
                  gravity:         np.ndarray,
                  damping:         float = 0.0,
                  volumetric:      bool  = False,
+                 corotational_tangent: bool = False,
                  capacity_verts:  int   = None,
                  capacity_tets:   int   = None,
                  capacity_factor: int   = 4):
@@ -107,6 +122,37 @@ class _FEMSimulator:
         # switching it on -- `_effective_constants()` reports what you get.
         self._volumetric = bool(volumetric)
         self._la_eff     = self._la if self._volumetric else 0.0
+        # Rotation derivative in the Jacobian, off by default.
+        #
+        # The default tangent is dP = 2 mu dF (+ lambda tr(dF) I), which holds
+        # the rotation at the identity and is built from rest shape only, so
+        # it never updates. Measured against a central-difference tangent of
+        # the actual force it is 66 to 103 per cent wrong once an element has
+        # rotated. That costs nothing while the shear term dominates, but the
+        # volumetric term scales as lambda/mu = 2 nu / (1 - 2 nu), which is 49
+        # at nu = 0.49, so past some Poisson ratio the badly linearised term
+        # is the dominant one, the implicit step stops describing the forces
+        # it integrates, and it overshoots hard enough to invert elements.
+        #
+        # With this on the tangent includes dR/dF and is exact (verified to
+        # 1e-8 against finite differences in tools/derive_corotational_tangent.py):
+        #
+        #     (tr(S) I - S) w = axial(R^T dF - dF^T R),   dR = R [w]x
+        #     dP = 2 mu (dF - dR) + lambda [ tr(R^T dF) R + (tr(S) - 3) dR ]
+        #
+        # The system matrix depends only on the element, not on the
+        # perturbation direction, so its inverse is formed ONCE per element
+        # per step and reused across all twelve directions. That is what makes
+        # it affordable: the arithmetic measured at -0.1 per cent against
+        # run-to-run drift of 25 per cent (tools/bench_tangent_ballast.py).
+        #
+        # CAUTION: the default tangent is deliberately positive semi-definite,
+        # which is what guarantees A = M - dt^2 K is SPD and CG is valid. The
+        # true corotational tangent carries no such guarantee. Check
+        # test_stiffness_is_positive_definite_on_the_free_dofs before trusting
+        # this at a given configuration.
+        self._corotational_tangent = bool(corotational_tangent)
+
         self._gravity = gravity.astype(np.float32)
         self._damping = float(damping)
 
@@ -127,13 +173,33 @@ class _FEMSimulator:
         self._p       = ti.Vector.field(3, dtype=ti.f32, shape=cv)
         self._z       = ti.Vector.field(3, dtype=ti.f32, shape=cv)
         # [rz, p*Ap, rz_new] -- kept on GPU so the PCG loop has zero Python syncs
-        self._cg_scalars = ti.field(dtype=ti.f32, shape=3)
+        # [rz, pAp, rz_new, halt]. `halt` is the truncated-CG flag: once a
+        # direction of non-positive curvature is found, every later iteration
+        # is a no-op and the solve returns the best iterate it had.
+        self._cg_scalars = ti.field(dtype=ti.f32, shape=4)
 
         # Jacobi preconditioner
         # _diag_K[i]: per-vertex diagonal of K (component-independent, precomputed at init)
         # _diag[i]:   diagonal of A = M - dt^2*K, rebuilt each step call
         self._diag_K = ti.field(dtype=ti.f32, shape=cv)
         self._diag   = ti.field(dtype=ti.f32, shape=cv)
+
+        if self._corotational_tangent:
+            # Refreshed once per step, read by every CG iteration. 19 floats
+            # per element: the rotation, the inverse of (tr(S) I - S), and
+            # tr(S) for the volumetric term. F is NOT cached, because
+            # tr(dR^T F) is identically zero for skew dR^T R against
+            # symmetric S, so the term that would need it vanishes.
+            self._R_cache    = ti.Matrix.field(3, 3, dtype=ti.f32, shape=ct)
+            self._Minv_cache = ti.Matrix.field(3, 3, dtype=ti.f32, shape=ct)
+            self._trS_cache  = ti.field(dtype=ti.f32, shape=ct)
+
+        if _TANGENT_TRACE:
+            # [0] non-finite cache entries, [1] max |Minv| entry,
+            # [2] elements that hit the singular guard, [3] pAp <= 0 count,
+            # [4] smallest pAp seen this step.
+            self._tan_diag  = ti.field(dtype=ti.f32, shape=5)
+            self._tan_frame = 0
 
         # Per-tet rest-shape data
         self._tets   = ti.Vector.field(4, dtype=ti.i32,  shape=ct)
@@ -605,6 +671,29 @@ class _FEMSimulator:
             F = Ds @ self._B[c]
 
             # Polar decomposition: F = R @ S, R is rotation (faster than SVD)
+            #
+            # R is a ROTATION even when det(F) < 0, i.e. when the element has
+            # folded through itself. That is not generally true of a polar
+            # decomposition: the textbook one (and numpy's) returns a
+            # REFLECTION there, det(R) = -1, which would make the element
+            # measure itself against a mirrored rest shape, report itself as
+            # mildly stretched while inside out, and push itself further in.
+            # Taichi's is built on its own SVD, which returns proper
+            # rotations and absorbs the sign into the smallest singular
+            # value -- the convention Irving, Teran and Fedkiw (2004) adopt
+            # for exactly this reason. So the force on an inverted element is
+            # already correctly restoring here, for free.
+            #
+            # Verified in tools/probe_polar_inverted.py (det(R) = +1 at
+            # det(F) down to -2, against -1 from numpy) and by
+            # tools/probe_invertible.py, which found an explicit
+            # singular-value stress path agreeing with this one to float32
+            # noise on inverted meshes.
+            #
+            # What is NOT handled is Irving's other half: clamping the
+            # singular values near zero so the force stays bounded through a
+            # degenerate configuration. Elements that invert are therefore
+            # signed correctly but not bounded.
             R, S = ti.polar_decompose(F)
             # Corotational stress. The second term is the volumetric part,
             # d/dF of (lambda/2) * tr(R^T F - I)^2 with R held fixed; it reduces
@@ -655,6 +744,86 @@ class _FEMSimulator:
                 self._b[i] = self._masses[i] * self.velocities[i] + dt * self._forces[i]
 
     @ti.kernel
+    def _cache_tangent(self, n_t: ti.i32):
+        """Refresh the per-element data the corotational tangent needs.
+
+        Once per step. Everything here depends on the element's current
+        configuration but NOT on the perturbation direction, which is why it
+        can be hoisted out of the twelve-direction loop in _matmul and out of
+        the CG iteration entirely.
+        """
+        for c in range(n_t):
+            if self._W[c] <= 0.0:
+                continue
+            verts = self._tets[c]
+            Ds = ti.Matrix.cols([
+                self.positions[verts[i]] - self.positions[verts[3]]
+                for i in range(3)
+            ])
+            R, S = ti.polar_decompose(Ds @ self._B[c])
+            trS = S[0, 0] + S[1, 1] + S[2, 2]
+            M = trS * ti.Matrix.identity(ti.f32, 3) - S
+            # The eigenvalues of M are the PAIRWISE SUMS of the singular
+            # values, so it goes singular when two of them sum to zero --
+            # reachable once an element inverts. Minv = 0 there makes dR = 0,
+            # which degrades exactly to the default tangent rather than to a
+            # wrong answer.
+            d = M.determinant()
+            scale = ti.max(1.0, ti.abs(trS)) ** 3
+            ok = ti.abs(d) > 1e-6 * scale
+            Mi = M.inverse() if ok else ti.Matrix.zero(ti.f32, 3, 3)
+            self._R_cache[c]    = R
+            self._trS_cache[c]  = trS
+            self._Minv_cache[c] = Mi
+            if ti.static(_TANGENT_TRACE):
+                worst = 0.0
+                nbad = 0
+                for i in ti.static(range(3)):
+                    for j in ti.static(range(3)):
+                        worst = ti.max(worst, ti.abs(Mi[i, j]))
+                        # x != x is the NaN test; f32 has no isnan in Taichi.
+                        if Mi[i, j] != Mi[i, j]:
+                            nbad += 1
+                        if ti.abs(Mi[i, j]) > 1e30:
+                            nbad += 1
+                        if R[i, j] != R[i, j]:
+                            nbad += 1
+                if nbad > 0:
+                    self._tan_diag[0] += 1.0
+                ti.atomic_max(self._tan_diag[1], worst)
+                if not ok:
+                    self._tan_diag[2] += 1.0
+
+    @ti.kernel
+    def _reset_tan_diag(self):
+        """MEASUREMENT ONLY (gated by --tangent-trace)."""
+        self._tan_diag[0] = 0.0
+        self._tan_diag[1] = 0.0
+        self._tan_diag[2] = 0.0
+        self._tan_diag[3] = 0.0
+        self._tan_diag[4] = 1e30
+
+    def _report_tan_diag(self):
+        """MEASUREMENT ONLY (gated by --tangent-trace). One sync per step.
+
+        Prints on any frame where something went wrong, and every 60th frame
+        otherwise so a clean run is visibly clean rather than merely silent.
+        """
+        if getattr(self, '_tan_quiet', False):
+            return          # a sweep reads _tan_diag itself; see tools/
+        d = self._tan_diag.to_numpy()
+        self._tan_frame += 1
+        bad = (d[0] > 0 or d[3] > 0)
+        if not bad and self._tan_frame % 60 != 0:
+            return
+        print('[TangentTrace] frame %d: cache nan=%d maxMinv=%.3e '
+              'singular_guard=%d | pAp neg=%d min=%.4g%s'
+              % (self._tan_frame, int(d[0]), d[1], int(d[2]), int(d[3]),
+                 d[4],
+                 '   <-- INDEFINITE, solve truncated' if d[3] > 0 else ''),
+              flush=True)
+
+    @ti.kernel
     def _matmul(self, ret: ti.template(), vel: ti.template(),
                 dt: ti.f32, n_v: ti.i32, n_t: ti.i32):
         """
@@ -688,6 +857,37 @@ class _FEMSimulator:
                     dP = 2.0 * self._mu * dF
                     if ti.static(self._la_eff != 0.0):
                         dP += self._la_eff * dF.trace() * ti.Matrix.identity(ti.f32, 3)
+                    if ti.static(self._corotational_tangent):
+                        # dR/dF, the term the default tangent drops.
+                        #   (tr(S) I - S) w = axial(R^T dF - dF^T R)
+                        #   dR = R [w]x
+                        # Scale the axial vector correctly or the whole term
+                        # reads as a no-op: 2x too large leaves the tangent
+                        # error IDENTICAL to applying no correction, and 2x
+                        # too small leaves it exactly halved. Neither looks
+                        # like a wrong answer. Verified numerically in
+                        # tools/verify_corotational_tangent.py, not by eye.
+                        Rc = self._R_cache[c]
+                        R_dF = Rc.transpose() @ dF
+                        # Ax is ALREADY antisymmetric, so its axial vector
+                        # is read straight off: no factor of 2 to undo here.
+                        # (The numpy derivation halves, because it forms
+                        # A[2,1] - A[1,2], which doubles. Carrying that 0.5
+                        # across halved the correction and halved the error
+                        # instead of removing it.)
+                        Ax = R_dF - R_dF.transpose()
+                        axl = ti.Vector([Ax[2, 1], Ax[0, 2], Ax[1, 0]])
+                        om = self._Minv_cache[c] @ axl
+                        dR = Rc @ ti.Matrix([[0.0, -om[2], om[1]],
+                                             [om[2], 0.0, -om[0]],
+                                             [-om[1], om[0], 0.0]])
+                        dP = 2.0 * self._mu * (dF - dR)
+                        if ti.static(self._la_eff != 0.0):
+                            # tr(dR^T F) is identically zero (skew against
+                            # symmetric), so only these two terms survive.
+                            dP += self._la_eff * (
+                                R_dF.trace() * Rc
+                                + (self._trS_cache[c] - 3.0) * dR)
                     dH = -W_c * dP @ B_c.transpose()
                     for i in ti.static(range(3)):
                         for j in ti.static(range(3)):
@@ -710,6 +910,7 @@ class _FEMSimulator:
             self._p[i] = z_i
             rz += r_i.dot(z_i)
         self._cg_scalars[0] = rz
+        self._cg_scalars[3] = 0.0
 
     @ti.kernel
     def _cg_dot_pAp(self, n_v: ti.i32):
@@ -718,11 +919,45 @@ class _FEMSimulator:
         for i in range(n_v):
             d += self._p[i].dot(self._mul_ans[i])
         self._cg_scalars[1] = d
+        if ti.static(_TANGENT_TRACE):
+            # p^T A p <= 0 means A is no longer positive definite, which the
+            # alpha guard below does NOT handle: it clamps to 1e-30 and the
+            # step length explodes rather than shrinking.
+            if d <= 0.0:
+                self._tan_diag[3] += 1.0
+            self._tan_diag[4] = ti.min(self._tan_diag[4], d)
 
     @ti.kernel
     def _pcg_update_step(self, n_v: ti.i32):
-        """alpha = rz/pAp; v += alpha*p; r -= alpha*Ap; z = precond(r); scalars[2] = r*z_new"""
-        alpha   = self._cg_scalars[0] / ti.max(self._cg_scalars[1], 1e-30)
+        """alpha = rz/pAp; v += alpha*p; r -= alpha*Ap; z = precond(r); scalars[2] = r*z_new
+
+        Truncated CG. The old line was
+
+            alpha = rz / ti.max(pAp, 1e-30)
+
+        which guards against pAp being a SMALL POSITIVE number and is actively
+        dangerous when pAp is negative: max(-2.65e4, 1e-30) is 1e-30, so alpha
+        becomes about 1e30 and one iteration sends every free vertex to NaN.
+        That was unreachable while the tangent was positive semi-definite by
+        construction, and reachable the moment it was not: measured at frame
+        416 of a drag, pAp = -2.65e4, mesh gone in that frame.
+
+        Non-positive curvature means the quadratic model has no minimum along
+        p, so there is no step length to compute. The standard answer (the
+        Steihaug truncation) is to stop and keep the best iterate so far,
+        which is what `halt` does: alpha is zero from here on, the remaining
+        iterations are no-ops, and the solve returns an under-converged but
+        finite velocity instead of an infinite one. Worst case the frame is
+        solved less accurately; the implicit step stays bounded.
+        """
+        pAp  = self._cg_scalars[1]
+        halt = self._cg_scalars[3]      # read before the write, not after
+        if pAp <= 0.0:
+            halt = 1.0
+            self._cg_scalars[3] = 1.0
+        alpha = 0.0
+        if halt == 0.0:
+            alpha = self._cg_scalars[0] / ti.max(pAp, 1e-30)
         rz_new  = 0.0
         for i in range(n_v):
             self.velocities[i] += alpha * self._p[i]
@@ -834,7 +1069,13 @@ class _FEMSimulator:
         if len(self._sa) > 0:
             self._apply_spring_forces(self._sa, self._sb, self._sr, self._sk)
             self._fcheck('_apply_spring_forces (cutting springs)')
+        if _TANGENT_TRACE:
+            self._reset_tan_diag()
+        if self._corotational_tangent:
+            self._cache_tangent(nt)
         self._cg(dt, cg_iters)
+        if _TANGENT_TRACE:
+            self._report_tan_diag()
         self._fcheck('_cg (implicit solve -> velocities)')
         self._apply_fixed(nv)
         self._fcheck('_apply_fixed')

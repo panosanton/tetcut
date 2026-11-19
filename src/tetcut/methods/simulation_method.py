@@ -576,6 +576,21 @@ class FEMMethod(SimulationMethod):
                                     stiffen the mesh artificially. Call
                                     `method._simulator.effective_constants()` to
                                     see what you are actually simulating.
+    corotational_tangent
+                   : bool  = False  differentiate the rotation in the implicit
+                                    Jacobian instead of holding it at the rest
+                                    shape. The default tangent is 13% wrong at
+                                    rest and 37% wrong at a 25 degree rotation;
+                                    this one matches a central difference of the
+                                    force to float precision in every state
+                                    tested (tools/verify_corotational_tangent.py).
+                                    Off by default because every published
+                                    result was measured without it. Costs nothing
+                                    measurable, since the solver is launch bound
+                                    rather than arithmetic bound, and it does NOT
+                                    cure locking: it only stops the implicit step
+                                    from overshooting into inverted elements
+                                    under a stiff material.
     density        : float = 1000.0 kg/m³ (distributed by tet volume)
     damping        : float = 1.0    velocity damping per second
     gravity        : list  = [0,0,0]
@@ -695,6 +710,8 @@ class FEMMethod(SimulationMethod):
             gravity       = gravity,
             damping       = float(self._params.get('damping', 1.0)),
             volumetric    = bool(self._params.get('volumetric', False)),
+            corotational_tangent = bool(
+                self._params.get('corotational_tangent', False)),
         )
 
         # Say out loud what material is actually being simulated. Without the
@@ -713,6 +730,10 @@ class FEMMethod(SimulationMethod):
             print('[FEM] material: E=%.4g nu=%.3g mu=%.4g (volumetric=%s)'
                   % (_eff['young_modulus'], _eff['poisson_ratio'],
                      _eff['mu'], _eff['volumetric']))
+        # Say which Jacobian is in the solver, for the same reason the material
+        # is announced: the difference is invisible until something diverges.
+        if self._simulator._corotational_tangent:
+            print('[FEM] tangent: corotational (dR/dF included)')
         self._pristine_n_orig   = len(tet_mesh.vertices)
         self._pristine_positions = tet_mesh.vertices.astype(np.float32).copy()
 
@@ -1295,9 +1316,18 @@ class FEMMethod(SimulationMethod):
             tets = sim._tets.to_numpy()[:nt].astype(np.int64)
             Wr = sim._W_rest.to_numpy()[:nt]
             Wc = sim._W.to_numpy()[:nt]
+            # Count the non-finite vertices explicitly. Without this the line
+            # reads "max|F|=nan" while the ranked list below shows tiny forces
+            # on a handful of pinned vertices, which looks like a contradiction
+            # or a broken scan. It is neither: argsort puts NaN last, so the
+            # list is reporting the only vertices still finite, and the count
+            # is what says how much of the mesh is gone.
+            n_bad_p = int((~np.isfinite(P)).any(axis=1).sum())
+            n_bad_v = int((~np.isfinite(V)).any(axis=1).sum())
             print(f"[ForceScan:{label}] nv={nv:,} nt={nt:,}  "
                   f"max|F|={fmag.max():.4g} median|F|={np.median(fmag):.4g}  "
-                  f"max|v|={vmag.max():.4g} median|v|={np.median(vmag):.4g}",
+                  f"max|v|={vmag.max():.4g} median|v|={np.median(vmag):.4g}  "
+                  f"nonfinite: pos={n_bad_p:,} vel={n_bad_v:,}",
                   flush=True)
             for tag, order in (("force", np.argsort(-fmag)[:top]),
                                ("veloc", np.argsort(-vmag)[:max(5, top // 3)])):
@@ -1306,15 +1336,27 @@ class FEMMethod(SimulationMethod):
                     rows = np.where((tets == v).any(axis=1))[0]
                     if len(rows):
                         _wr = Wr[rows]; _wc = Wc[rows]
-                        n_degen = int((_wr <= 1e-9).sum())
+                        # _W_rest is written ONLY when a tet is deactivated
+                        # (the kernel stashes its volume there). The field is
+                        # zero-initialised, so on an UNCUT mesh every entry is
+                        # legitimately 0 and reading _W_rest alone reports the
+                        # whole mesh as degenerate. It did, which sent one
+                        # investigation chasing a defect that was not there.
+                        #
+                        # The pristine volume is _W while a tet is active and
+                        # _W_rest once it has been deactivated. Degenerate
+                        # means that value is ~0 in BOTH, which is the
+                        # rest-degenerate element of Section 7.2.
+                        _pristine = np.where(_wc > 0.0, _wc, _wr)
+                        n_degen = int((_pristine <= 1e-9).sum())
                         n_act = int((_wc > 0).sum())
-                        wr_min = float(_wr.min())
+                        wr_min = float(_pristine.min())
                     else:
                         n_degen = n_act = 0; wr_min = float('nan')
                     print(f"[ForceScan:{label}]  ({tag}) vert {v} |F|={fmag[v]:.4g} "
                           f"|v|={vmag[v]:.4g} pos=({P[v,0]:+.2f},{P[v,1]:+.2f},"
                           f"{P[v,2]:+.2f}) tets={len(rows)}(active={n_act}) "
-                          f"degen_Wrest~0={n_degen} minWrest={wr_min:.2e}",
+                          f"rest_degen={n_degen} min_pristine_W={wr_min:.2e}",
                           flush=True)
         except Exception as _e:
             print(f"[ForceScan:{label}] skipped ({_e})", flush=True)

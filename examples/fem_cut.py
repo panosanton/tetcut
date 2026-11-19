@@ -104,6 +104,13 @@ def main():
                         help='Debug: trace every force-manip site and report the '
                              'FIRST one each frame that makes forces/velocities/'
                              'positions go bad (sniffed from argv at import).')
+    parser.add_argument('--tangent-trace', action='store_true', default=False,
+                        help='Debug: per-step report on the corotational '
+                             'tangent -- whether its cached per-element data '
+                             'went non-finite, and whether p^T A p ever left '
+                             'the positive half-line (which breaks CG). Also '
+                             'useful WITHOUT --corotational-tangent, as the '
+                             'control (sniffed from argv at import).')
     # UNFINISHED -- kept for A/B comparison only, do not enable for real runs.
     #
     # Sets min_active_tets=2, which slaves vertices held by fewer than two
@@ -139,6 +146,105 @@ def main():
                              'injects the unbalanced force of that tet. '
                              'Kept for '
                              'A/B only; see thesis-report/TODO.md TODO-HINGE.')
+    # --- material -------------------------------------------------------
+    # The delivered default realises nu = 0: the stress is P = 2 mu (F - R)
+    # with no volumetric term, so a supplied Poisson ratio only rescales
+    # stiffness and the body has no Poisson effect at all. It does not bulge
+    # when squeezed or thin when stretched.
+    #
+    # --volumetric adds the lambda term, so (E, nu) are realised as supplied.
+    # The term is implemented and verified; it is off by default because
+    # linear tetrahedra lock volumetrically near the incompressible limit.
+    # Measured cost against the analytical cantilever deflection, finest mesh
+    # (thesis Table 6.7):
+    #
+    #     nu = 0.0    0.812   baseline, no Poisson effect
+    #     nu = 0.3    0.788   3% penalty      <- a real Poisson effect, cheap
+    #     nu = 0.45   0.599   26% penalty
+    #     nu = 0.49   0.290   64% penalty, 2.8x too stiff
+    #
+    # So 0.3 buys genuine volumetric coupling for almost nothing, while
+    # tissue-like 0.45 to 0.5 needs a mixed or stabilised element formulation
+    # that this work does not implement. Those numbers are from a STATIC
+    # cantilever; nothing has yet measured what the term does across a cut.
+    parser.add_argument('--volumetric', action='store_true', default=False,
+                        help='Add the volumetric (lambda) stress term so the '
+                             'Poisson ratio is actually realised. Off by '
+                             'default: linear tets lock as nu approaches 0.5. '
+                             'At nu=0.3 the penalty is about 3 percent.')
+    parser.add_argument('--poisson-ratio', dest='poisson_ratio', type=float,
+                        default=0.0,
+                        help='Poisson ratio (default: 0.0). INERT unless '
+                             '--volumetric is passed, in which case it only '
+                             'rescales stiffness. Try 0.3 with --volumetric.')
+    parser.add_argument('--young-modulus', dest='young_modulus', type=float,
+                        default=None,
+                        help='Young modulus in Pa (default: 3.5714e4, the '
+                             'modulus the delivered configuration realises).')
+    # The implicit solver's Jacobian holds the element rotation fixed at the
+    # rest shape, so it describes a material that cannot rotate. Measured
+    # against a central difference of the force it is 13% wrong at rest, 37%
+    # wrong at a 25 degree rotation and 74% wrong squashed to 40%. That error
+    # is harmless while lambda is zero and dominant once the volumetric term
+    # is on, because lambda/mu = 2nu/(1-2nu) is 16 at nu=0.45 and 49 at 0.49:
+    # the badly linearised term is the big one. Section 9.3 argues this is why
+    # a stiff material overshoots into inverted elements rather than settling.
+    #
+    # --corotational-tangent differentiates the rotation too, which makes the
+    # operator exact to float precision in every state tested. It is off by
+    # default because every published result was measured without it. It costs
+    # nothing measurable (-0.1% in tools/bench_tangent_ballast.py, well inside
+    # pass-to-pass drift) because the solver is launch bound, not arithmetic
+    # bound. It does NOT cure locking: nu=0.45 becomes usable, not correct.
+    parser.add_argument('--corotational-tangent', dest='corotational_tangent',
+                        action='store_true', default=False,
+                        help='Include dR/dF in the implicit Jacobian. Off by '
+                             'default. Costs nothing measurable and stops the '
+                             'implicit step overshooting into inverted '
+                             'elements under a stiff material; does not fix '
+                             'locking. Try it with --volumetric.')
+    # --- integrator, exposed for diagnosing the volumetric oscillation -----
+    # The velocity clamp is applied in _integrate, AFTER _cg has solved the
+    # implicit system. Implicit Euler's unconditional stability is a property
+    # of the system that was solved; a clamp applied outside it is a hard
+    # nonlinearity in the loop, so whenever it is active that guarantee is
+    # void. Raising it is the direct test of whether it is sustaining a limit
+    # cycle rather than merely bounding one.
+    parser.add_argument('--drag-mode', dest='drag_mode', default='elastic',
+                        choices=('elastic', 'rigid', 'force'),
+                        help="Initial left-drag behaviour, also cycled with M. "
+                             "'elastic' and 'rigid' pin the grabbed verts and "
+                             "write them to the cursor, so the material cannot "
+                             "resist at all. 'force' pulls them with a damped "
+                             "spring and leaves them free, which is the mode "
+                             "that can show real locking.")
+    parser.add_argument('--drag-accel', dest='drag_accel', type=float,
+                        default=200.0,
+                        help='Pull strength for --drag-mode force, as an '
+                             'acceleration in 1/s^2 (default: 200). Mass '
+                             'independent on purpose: a fixed force would '
+                             'fling near-zero-mass cut verts to the clamp.')
+    parser.add_argument('--drag-max-accel', dest='drag_max_accel', type=float,
+                        default=500.0,
+                        help='Ceiling on the force-mode pull, in 1/s^2 '
+                             '(default: 500). Without a ceiling the pull '
+                             'grows with how far the cursor has run ahead of '
+                             'a vertex that will not follow, so it eventually '
+                             'overpowers any material. Lower it until the '
+                             'oscillation stops: that value is the load the '
+                             'material tolerates.')
+    parser.add_argument('--v-max', dest='v_max', type=float, default=20.0,
+                        help='Velocity clamp in m/s (default: 20). Applied '
+                             'after the implicit solve, so it can sustain an '
+                             'oscillation. Raise it to test whether it is in '
+                             'the loop.')
+    parser.add_argument('--time-step', dest='time_step', type=float,
+                        default=0.01,
+                        help='Frame dt in seconds (default: 0.01). Lower it '
+                             'to test whether an overshoot is an integration '
+                             'problem: implicit Euler with an inconsistent '
+                             'Jacobian is not unconditionally stable, but it '
+                             'does behave better at smaller dt.')
     parser.add_argument('--cg_iters', type=int, default=20,
                         help='CG solver iterations (default: 20; increase for larger/stiffer meshes)')
     parser.add_argument('--tet_scale', type=float, default=1.0,
@@ -285,7 +391,7 @@ def main():
     # FEMMethod reads only its keys (young_modulus, poisson_ratio, density, cg_iters).
     taichi_comp = TaichiSimulationComponent(
         tet_mesh,
-        time_step             = 0.01,    # implicit solver — larger dt is stable
+        time_step             = args.time_step,
         substeps              = 1,       # no substeps needed for implicit FEM
         stiffness             = 200.0,   # cutting spring stiffness
         damping               = 2.0,
@@ -293,7 +399,7 @@ def main():
         gravity               = [0.0, 0.0, 0.0],
         opening_speed         = 5.0,
         poke_speed            = 2.0,
-        v_max                 = 20.0,
+        v_max                 = args.v_max,
         spring_damping        = 0.0,
         blade_travel_dir      = blade_dir.tolist(),
         blade_speed           = 0.5,
@@ -318,18 +424,28 @@ def main():
                                           min_active_tets=(2 if args.hinge_fix else 1),
                                           island_reattach=not args.no_island_reattach),
     )
-    # FEM material params — passed through to FEMMethod.initialize() via _sim_params
     taichi_comp.stiffness = 200.0   # reused as cutting spring k
 
-    # Inject FEM-specific keys by monkey-patching the component's param dict after
-    # on_create_entity runs — or pre-set them so on_create_entity picks them up.
-    # Cleanest: subclass or use a custom params attribute.
-    # For now, FEMMethod uses its own defaults (young_modulus=5e4, poisson_ratio=0.4, density=1000).
+    # FEM material params. These reach FEMMethod.initialize() through
+    # extra_params, which the system merges into the dict it builds. Before
+    # that passthrough existed the material could only ever be the defaults
+    # in simulation_method.py, whatever was asked for here.
+    _material = {
+        'poisson_ratio': args.poisson_ratio,
+        'volumetric':    args.volumetric,
+        'corotational_tangent': args.corotational_tangent,
+    }
+    if args.young_modulus is not None:
+        _material['young_modulus'] = args.young_modulus
+    taichi_comp.extra_params = _material
 
     taichi_comp.cut_plane_origin  = origin.tolist()
     taichi_comp.cut_plane_normal  = normal.tolist()
     taichi_comp.hide_wound_faces  = False
     taichi_comp.use_culling       = args.culling
+    taichi_comp._drag_mode        = args.drag_mode
+    taichi_comp._drag_accel       = args.drag_accel
+    taichi_comp._drag_max_accel   = args.drag_max_accel
     # taichi_comp.use_culling       = False
 
     # Multi-cut helper: pressing R regenerates a random cut plane.

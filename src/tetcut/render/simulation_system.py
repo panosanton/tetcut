@@ -141,6 +141,13 @@ class TaichiSimulationComponent(Component):
         self.fixed_mask:          np.ndarray           = None
         self.poke_mask:           np.ndarray           = None
 
+        # Extra backend-specific params, merged into the dict handed to
+        # method.initialize(). The component models the spring-mass
+        # vocabulary explicitly; this is how FEM-only keys reach the method
+        # (young_modulus, poisson_ratio, density, volumetric,
+        # corotational_tangent, cg_iters).
+        self.extra_params     = {}
+
         # One-shot cut (C key) — kept for testing
         self.should_cut       = False
         self.cut_plane_origin = [0.0, 0.0, 0.0]
@@ -243,6 +250,13 @@ class TaichiSimulationSystem(System):
             'blade_speed':         comp.blade_speed,
             'opening_ramp_frames': comp.opening_ramp_frames,
         }
+        # Backend-specific keys the component does not model explicitly. The
+        # dict above is the spring-mass vocabulary; FEM also reads
+        # young_modulus, poisson_ratio, density, volumetric and cg_iters, and
+        # without this passthrough those could only ever take their defaults
+        # in simulation_method.py. Set comp.extra_params before the entity is
+        # created. Keys here win, so a caller can override anything above.
+        _sim_params.update(getattr(comp, 'extra_params', None) or {})
         if comp._method_instance is not None:
             comp.method = comp._method_instance
         else:
@@ -570,13 +584,31 @@ class TaichiSimulationSystem(System):
         self._pick_lmb_prev = lmb_now
         self._pick_rmb_prev = rmb_now
 
-        # --- M key: toggle island-drag mode (elastic <-> rigid) ---
+        # --- M key: cycle drag mode (elastic -> rigid -> force) ---
+        # 'elastic' and 'rigid' are KINEMATIC: the grabbed verts are pinned
+        # and written to the cursor every frame, so the material cannot push
+        # back however stiff it is. That is fine for positioning a piece, and
+        # useless for asking what the material would do, because the actuator
+        # always wins.
+        #
+        # 'force' leaves them free and pulls with a damped spring, so a stiff
+        # material genuinely resists. Use it to tell real locking (the mesh
+        # barely moves) apart from an infinitely strong actuator fighting a
+        # locked mesh (a stress singularity at the grab, which is what the
+        # volumetric runs showed).
+        _DRAG_MODES = ('elastic', 'rigid', 'force')
+        _DRAG_DESC = {
+            'elastic': 'KINEMATIC: pin the clicked tet + 1-ring, FEM pulls the rest',
+            'rigid':   'KINEMATIC: translate the whole connected component',
+            'force':   'FORCE: damped spring toward the cursor, material can resist',
+        }
         m_now = InputManager().get_key_down(glfw.KEY_M)
         if m_now and not getattr(self, '_m_prev', False):
             cur = getattr(comp, '_drag_mode', 'elastic')
-            comp._drag_mode = 'rigid' if cur == 'elastic' else 'elastic'
-            print(f"[Drag] mode = {comp._drag_mode}  "
-                  f"({'translate whole connected component' if comp._drag_mode == 'rigid' else 'pin tet, FEM pulls the island'})")
+            nxt = _DRAG_MODES[(_DRAG_MODES.index(cur) + 1) % len(_DRAG_MODES)] \
+                if cur in _DRAG_MODES else 'elastic'
+            comp._drag_mode = nxt
+            print(f"[Drag] mode = {nxt}  ({_DRAG_DESC[nxt]})")
         self._m_prev = m_now
         gl.glPolygonMode(gl.GL_FRONT_AND_BACK,
                          gl.GL_LINE if getattr(comp, '_wireframe', False) else gl.GL_FILL)

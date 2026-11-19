@@ -206,7 +206,7 @@ def polar_rotation(F: np.ndarray) -> np.ndarray:
 
 def make_sim(verts, tets, young_modulus=1.0e5, poisson_ratio=0.3,
              density=1000.0, fixed=None, gravity=(0.0, 0.0, 0.0),
-             volumetric=False):
+             volumetric=False, corotational_tangent=False):
     """
     Build a simulator with capacity equal to the mesh (nothing here cuts, so
     the usual 4x headroom would only waste memory across a parametrised run).
@@ -223,6 +223,7 @@ def make_sim(verts, tets, young_modulus=1.0e5, poisson_ratio=0.3,
         density=density,
         gravity=np.asarray(gravity, dtype=np.float32),
         volumetric=volumetric,
+        corotational_tangent=corotational_tangent,
         capacity_verts=n + 1,
         capacity_tets=len(tets) + 1,
     )

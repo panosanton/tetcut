@@ -732,10 +732,17 @@ def drag_begin(comp, mesh_comp, camera_comp, camera_transform,
 
     # Pin the controlled verts so the solve treats them as kinematic and our
     # per-frame position write is respected.
+    #
+    # NOT in 'force' mode. There the whole point is that the material gets a
+    # vote: the grabbed verts stay free and are pulled by a real force, so a
+    # stiff material can refuse to follow. Pinning them makes the actuator
+    # infinitely strong, which tells you nothing about the material -- the
+    # same reason the kinematic constraint of Section 7.4 was withdrawn.
     fixed = sim._fixed.to_numpy()
     saved_fixed = fixed[ctrl_verts].copy()
-    fixed[ctrl_verts] = 1
-    sim._fixed.from_numpy(fixed)
+    if mode != 'force':
+        fixed[ctrl_verts] = 1
+        sim._fixed.from_numpy(fixed)
 
     # Suspend orphan slaving for the controlled verts (else the per-step orphan
     # kinematics overrides our drag each frame). Saved + restored on release.
@@ -752,6 +759,17 @@ def drag_begin(comp, mesh_comp, camera_comp, camera_transform,
             comp.method._orphan_masters = np.asarray(comp.method._orphan_masters)[keep]
             comp.method._orphan_offsets = np.asarray(comp.method._orphan_offsets)[keep]
 
+    # Active tets touching the grabbed verts. Watched every frame in force
+    # mode so we can see the STATE the elements are in when an oscillation
+    # starts, rather than only that it started. One SVD per element gives
+    # both numbers that matter and neither depends on the material:
+    #   det(F)   volume ratio. Toward 0 is collapsing, below 0 is inverted
+    #            and the corotational model no longer means anything.
+    #   |F - R|  strain magnitude, = sqrt(sum (s_i - 1)^2) from the same
+    #            singular values, since |F - R| = |R(S - I)| = |S - I|.
+    _touch = np.isin(tets_np, ctrl_verts).any(axis=1) & (W > 0.0)
+    watch_tets = np.where(_touch)[0].astype(np.int64)
+
     start_pos = sim.positions.to_numpy()
     comp._drag_state = {
         'mode':          mode,
@@ -762,10 +780,67 @@ def drag_begin(comp, mesh_comp, camera_comp, camera_transform,
         'grab_world':    hit_world.astype(np.float32),
         'saved_fixed':   saved_fixed,
         'saved_orphans': saved_orphans,
+        # 'force' mode only: the pull is an acceleration, not a force, so it
+        # is independent of vertex mass. That matters on this mesh, where
+        # cut-adjacent verts can carry a mass near zero and a fixed force
+        # would fling them to the clamp while the body barely moved.
+        'k_accel':       float(getattr(comp, '_drag_accel', 200.0)),
+        'a_max':         float(getattr(comp, '_drag_max_accel', 500.0)),
+        'dt':            float(getattr(comp, 'time_step', 0.01)),
+        'watch_tets':    watch_tets,
+        'watch_B':       sim._B.to_numpy()[watch_tets].astype(np.float64),
+        'watch_rows':    tets_np[watch_tets].astype(np.int64),
     }
     print(f"[Drag] begin ({mode}): tet {tet0}, controlling "
           f"{len(ctrl_verts)} verts. Drag to move, release to drop.")
     return True
+
+
+def _report_grab_state(comp, st, sim, every=20):
+    """
+    MEASUREMENT. What state are the elements around the grab actually in?
+
+    Printed every `every` frames of a force drag, so when an oscillation
+    starts you can read what the material was doing at that moment instead of
+    inferring it. Both quantities come from one SVD of F per element and
+    neither depends on E or nu, so the same thresholds mean the same thing at
+    every Poisson ratio:
+
+        det(F)   volume ratio. 1.0 is volume preserving. Approaching 0 is a
+                 collapsing element; NEGATIVE is an inverted one, at which
+                 point the corotational stress is meaningless and anything
+                 downstream of it is noise.
+        |F - R|  strain magnitude. 0 is rigid motion. The corotational linear
+                 model is a small-strain model, so large values here mean the
+                 constitutive law is being used outside its range.
+
+    If an oscillation begins while det(F) is near 1 and the strain is modest,
+    the elements are in a perfectly reasonable state and the instability is
+    the solver's, not the material's.
+    """
+    rows = st.get('watch_rows')
+    if rows is None or not len(rows):
+        return
+    st['_probe_n'] = st.get('_probe_n', 0) + 1
+    if st['_probe_n'] % every:
+        return
+    try:
+        P = sim.positions.to_numpy().astype(np.float64)
+        x = P[rows]                                   # (M,4,3)
+        Ds = np.stack([x[:, 0] - x[:, 3],
+                       x[:, 1] - x[:, 3],
+                       x[:, 2] - x[:, 3]], axis=2)    # (M,3,3)
+        F = Ds @ st['watch_B']
+        s = np.linalg.svd(F, compute_uv=False)        # (M,3)
+        det = np.linalg.det(F)
+        strain = np.sqrt(((s - 1.0) ** 2).sum(axis=1))
+        n_inv = int((det <= 0.0).sum())
+        print("[GrabState] tets=%d  det(F) min=%.4f max=%.4f  inverted=%d  "
+              "|F-R| max=%.4f mean=%.4f"
+              % (len(rows), float(det.min()), float(det.max()), n_inv,
+                 float(strain.max()), float(strain.mean())), flush=True)
+    except Exception as _e:
+        print("[GrabState] skipped (%s)" % _e, flush=True)
 
 
 def drag_update(comp, camera_comp, camera_transform,
@@ -783,11 +858,57 @@ def drag_update(comp, camera_comp, camera_transform,
         return
     offset = (target - st['grab_world']).astype(np.float32)
     sim = comp.simulator
+    verts = st['verts']
+    goal = (st['start_pos'] + offset).astype(np.float32)
+
+    if st['mode'] == 'force':
+        # Pull the grabbed verts toward the cursor with a damped spring,
+        # expressed as an acceleration so it does not depend on vertex mass,
+        # and applied as a velocity change BEFORE the step so the implicit
+        # solve carries it as v_old. The material can resist it.
+        #
+        # Damping is critical for a unit-mass oscillator, c = 2 sqrt(k), so
+        # the grab settles on the cursor instead of ringing around it and
+        # there is only one knob to tune.
+        #
+        # The pull is CAPPED. Without a cap this is a spring whose extension
+        # is the distance the cursor has run ahead of a vertex that cannot
+        # follow, so against a stiff material it grows without bound and
+        # eventually overpowers anything -- which is the pinned actuator's
+        # problem wearing a different hat, just delayed by however long it
+        # takes to drag that far. A real probe has a maximum grip. Only the
+        # spring part is capped; damping is left alone because it only ever
+        # removes energy.
+        k = st['k_accel']
+        c = 2.0 * np.sqrt(k)
+        a_max = st['a_max']
+        pos = sim.positions.to_numpy()[verts]
+        vel = sim.velocities.to_numpy()
+
+        spring = k * (goal - pos)
+        mag = np.linalg.norm(spring, axis=1)
+        over = mag > a_max
+        if over.any():
+            spring[over] *= (a_max / mag[over])[:, None]
+        accel = spring - c * vel[verts]
+        vel[verts] += accel * st['dt']
+        sim.velocities.from_numpy(vel)
+
+        st['peak_lag'] = max(st.get('peak_lag', 0.0),
+                             float(np.abs(goal - pos).max()))
+        st['peak_pull'] = max(st.get('peak_pull', 0.0), float(mag.max()))
+        st['frames_capped'] = st.get('frames_capped', 0) + int(bool(over.any()))
+        st['frames'] = st.get('frames', 0) + 1
+        _report_grab_state(comp, st, sim)
+        return
+
+    # elastic / rigid: kinematic. The verts are pinned, so writing position
+    # directly IS the actuation, and the material has no say.
     pos = sim.positions.to_numpy()
-    pos[st['verts']] = st['start_pos'] + offset
+    pos[verts] = goal
     sim.positions.from_numpy(pos)
     vel = sim.velocities.to_numpy()
-    vel[st['verts']] = 0.0
+    vel[verts] = 0.0
     sim.velocities.from_numpy(vel)
 
 
@@ -796,6 +917,18 @@ def drag_end(comp):
     st = getattr(comp, '_drag_state', None)
     if st is None:
         return
+    if st.get('mode') == 'force' and st.get('frames'):
+        # What the actuator actually managed, so a run reports a number
+        # rather than an impression. `lag` is how far the cursor got ahead of
+        # the grabbed verts: small means the material followed, large means
+        # it refused. `capped` is the fraction of frames the pull was at its
+        # ceiling, so a run that oscillated while never reaching the cap was
+        # not out-pulled and the cause is elsewhere.
+        print("[Drag] force mode: peak pull %.1f of %.1f max (%.0f%% of "
+              "frames capped), peak cursor lag %.4f"
+              % (st.get('peak_pull', 0.0), st['a_max'],
+                 100.0 * st.get('frames_capped', 0) / st['frames'],
+                 st.get('peak_lag', 0.0)), flush=True)
     sim = comp.simulator
     fixed = sim._fixed.to_numpy()
     fixed[st['verts']] = st['saved_fixed']

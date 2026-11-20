@@ -712,6 +712,10 @@ class FEMMethod(SimulationMethod):
             volumetric    = bool(self._params.get('volumetric', False)),
             corotational_tangent = bool(
                 self._params.get('corotational_tangent', False)),
+            adaptive_substeps = int(
+                self._params.get('adaptive_substeps', 0)),
+            osc_threshold = int(self._params.get('osc_threshold', 8)),
+            osc_hold_frames = int(self._params.get('osc_hold_frames', 30)),
         )
 
         # Say out loud what material is actually being simulated. Without the
@@ -734,6 +738,12 @@ class FEMMethod(SimulationMethod):
         # is announced: the difference is invisible until something diverges.
         if self._simulator._corotational_tangent:
             print('[FEM] tangent: corotational (dR/dF included)')
+        if self._simulator._adaptive_substeps:
+            print('[FEM] adaptive substeps: %dx, held %d frames, when more '
+                  'than %d vertices flip-flop on consecutive frames'
+                  % (self._simulator._adaptive_substeps,
+                     self._simulator._osc_hold_frames,
+                     self._simulator._osc_threshold))
         self._pristine_n_orig   = len(tet_mesh.vertices)
         self._pristine_positions = tet_mesh.vertices.astype(np.float32).copy()
 

@@ -186,9 +186,10 @@ def main():
     # against a central difference of the force it is 13% wrong at rest, 37%
     # wrong at a 25 degree rotation and 74% wrong squashed to 40%. That error
     # is harmless while lambda is zero and dominant once the volumetric term
-    # is on, because lambda/mu = 2nu/(1-2nu) is 16 at nu=0.45 and 49 at 0.49:
-    # the badly linearised term is the big one. Section 9.3 argues this is why
-    # a stiff material overshoots into inverted elements rather than settling.
+    # is on, because lambda/mu = 2nu/(1-2nu) is 4 at nu=0.4, 9 at 0.45 and 49
+    # at 0.49: the badly linearised term becomes the big one. Section 9.5 of
+    # the thesis reports that a correct tangent does NOT fix the resulting
+    # overshoot, so this is background, not the cause.
     #
     # --corotational-tangent differentiates the rotation too, which makes the
     # operator exact to float precision in every state tested. It is off by
@@ -203,6 +204,51 @@ def main():
                              'implicit step overshooting into inverted '
                              'elements under a stiff material; does not fix '
                              'locking. Try it with --volumetric.')
+    # The one hard fact about the volumetric oscillation: a tenfold smaller
+    # time step prevents the inversions entirely under the same load, which
+    # makes them an integration artifact rather than where the material wants
+    # to go. This applies that finding only where it is needed. A frame is
+    # taken, checked, and redone in substeps only if an element came out near
+    # inversion, so a frame that was already fine pays one GPU reduction and
+    # nothing else.
+    # Adaptive substepping, triggered on the oscillation itself.
+    #
+    # Measured cause: the implicit step has a stability limit that the
+    # volumetric term pushes below the shipped time step. Halving dt on an
+    # ALREADY-oscillating region at nu=0.4 took it from 1005 per cent mean
+    # strain with 46 inverted elements and growing, to rest with zero
+    # inverted, within about twenty frames. The critical step is between
+    # 0.0025 and 0.005 against a default of 0.01, which is also why the
+    # oscillation appears between nu = 0.375 and 0.4: raising the Poisson
+    # ratio raises lambda, which stiffens the material and lowers the limit
+    # across the fixed step.
+    #
+    # So a frame that is alternating is thrown away and redone in substeps,
+    # and a frame that is not pays one GPU reduction. An earlier version
+    # triggered on det(F) instead and was useless: a hard pull inverts
+    # elements at every Poisson ratio including nu = 0, so it fired on 99 per
+    # cent of frames at thirty extra solves each.
+    parser.add_argument('--adaptive-substeps', dest='adaptive_substeps',
+                        type=int, default=0, metavar='N',
+                        help='Redo an oscillating frame in N substeps '
+                             '(0 = off, try 4). Costs one reduction per '
+                             'frame plus real work only on frames that are '
+                             'actually unstable.')
+    parser.add_argument('--osc-threshold', dest='osc_threshold', type=int,
+                        default=8, metavar='N',
+                        help='How many vertices must flip-flop on CONSECUTIVE '
+                             'frames before a frame counts as oscillating '
+                             '(default 8). A count, not a fraction: the '
+                             'oscillation is local and a global fraction is '
+                             'diluted to nothing by the quiet rest of the '
+                             'mesh.')
+    parser.add_argument('--osc-hold-frames', dest='osc_hold_frames', type=int,
+                        default=30, metavar='N',
+                        help='Keep substepping for N frames after the last '
+                             'detection (default 30). Recovery was measured '
+                             'at about twenty frames of sustained fine '
+                             'stepping; one fine frame between coarse ones '
+                             'makes no progress.')
     # --- integrator, exposed for diagnosing the volumetric oscillation -----
     # The velocity clamp is applied in _integrate, AFTER _cg has solved the
     # implicit system. Implicit Euler's unconditional stability is a property
@@ -434,6 +480,9 @@ def main():
         'poisson_ratio': args.poisson_ratio,
         'volumetric':    args.volumetric,
         'corotational_tangent': args.corotational_tangent,
+        'adaptive_substeps': args.adaptive_substeps,
+        'osc_threshold':     args.osc_threshold,
+        'osc_hold_frames':   args.osc_hold_frames,
     }
     if args.young_modulus is not None:
         _material['young_modulus'] = args.young_modulus

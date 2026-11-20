@@ -610,6 +610,37 @@ class TaichiSimulationSystem(System):
             comp._drag_mode = nxt
             print(f"[Drag] mode = {nxt}  ({_DRAG_DESC[nxt]})")
         self._m_prev = m_now
+
+        # K halves the time step, L restores it. The point is to change dt on
+        # an ALREADY-ESTABLISHED oscillation, so nothing about provoking it
+        # differs between the two readings. Launching with a smaller
+        # --time-step does not answer the same question: a smaller step also
+        # delivers less simulated time per second of dragging, so failing to
+        # provoke the oscillation is ambiguous between "the mode is
+        # suppressed" and "the same load could not be applied in the same
+        # wall-clock time".
+        #
+        # A period-2 numerical mode depends on dt and must die when dt falls.
+        # Material behaviour does not care about dt at all.
+        if not hasattr(comp, '_time_step_orig'):
+            comp._time_step_orig = float(comp.time_step)
+        # '[' halves, ']' restores. NOT K and L: those are already bound to the
+        # Taichi profiler above, and because that handler runs first and
+        # consumes the keypress edge, a second binding on the same key is dead
+        # code that silently never fires.
+        lb_now = InputManager().get_key_down(glfw.KEY_LEFT_BRACKET)
+        if lb_now and not getattr(self, '_lb_prev', False):
+            comp.time_step = float(comp.time_step) * 0.5
+            print('[Step] time_step = %.6g (halved; ] restores)'
+                  % comp.time_step, flush=True)
+        self._lb_prev = lb_now
+        rb_now = InputManager().get_key_down(glfw.KEY_RIGHT_BRACKET)
+        if rb_now and not getattr(self, '_rb_prev', False):
+            comp.time_step = float(comp._time_step_orig)
+            print('[Step] time_step = %.6g (restored)' % comp.time_step,
+                  flush=True)
+        self._rb_prev = rb_now
+
         gl.glPolygonMode(gl.GL_FRONT_AND_BACK,
                          gl.GL_LINE if getattr(comp, '_wireframe', False) else gl.GL_FILL)
         if comp.use_culling:

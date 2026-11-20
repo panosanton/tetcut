@@ -821,10 +821,68 @@ def _report_grab_state(comp, st, sim, every=20):
     rows = st.get('watch_rows')
     if rows is None or not len(rows):
         return
+    # Oscillation detection runs EVERY frame, not every `every`-th, because
+    # what is being detected has a period of two frames and sampling every
+    # twentieth would alias it away completely. A vertex counts as reversing
+    # when its velocity turns more than 90 degrees from the previous frame
+    # while both frames carry real speed. The resulting fraction is the same
+    # `alternation` number tools/probe_poisson_threshold.py reports, so an
+    # interactive run and a headless one can be compared directly.
+    #
+    # It watches the whole grabbed REGION, not the grabbed vertices. In force
+    # mode the grabbed vertices are driven by the drag spring, so their
+    # velocity follows the cursor and rarely reverses, while the twitching is
+    # in the material around them. Watching only the grabbed set reported
+    # osc = 0% on a run carrying 61 inverted elements, which is how this was
+    # caught.
+    if '_watch_verts' not in st:
+        st['_watch_verts'] = np.unique(np.asarray(rows).reshape(-1))
+        # The neighbourhood MINUS the grabbed vertices. The drag writes
+        # velocity only into the grabbed ones, so this subset can only gain
+        # energy through the simulation itself. If its kinetic energy climbs
+        # while the actuator is doing nothing, the step is creating energy,
+        # which an implicit integrator is not supposed to do. That is the
+        # measurement the loop needs: the chain force -> solve -> velocity ->
+        # position -> force closes on itself, so the question stopped being
+        # "what moves F" and became "which arrow adds energy".
+        st['_free_verts'] = np.setdiff1d(st['_watch_verts'],
+                                         np.asarray(st['verts']))
+        st['_m_free'] = (sim._masses.to_numpy()[st['_free_verts']]
+                         .astype(np.float64))
+    try:
+        _vf = sim.velocities.to_numpy()[st['_free_verts']].astype(np.float64)
+        _ke = 0.5 * float((st['_m_free'] * (_vf ** 2).sum(axis=1)).sum())
+        st['_ke_now'] = _ke
+        if '_ke_win0' not in st:
+            st['_ke_win0'] = _ke
+        st['_ke_max'] = max(st.get('_ke_max', 0.0), _ke)
+
+        _v = sim.velocities.to_numpy()[st['_watch_verts']].astype(np.float64)
+        _vp = st.get('_v_prev')
+        if _vp is not None and _vp.shape == _v.shape:
+            _m = np.linalg.norm(_v, axis=1) * np.linalg.norm(_vp, axis=1)
+            _live = _m > 1e-4
+            _rev = (np.einsum('ij,ij->i', _v, _vp) < 0.0) & _live
+            st['_alt_hits'] = st.get('_alt_hits', 0) + int(_rev.sum())
+            st['_alt_n'] = st.get('_alt_n', 0) + int(_live.sum())
+        st['_v_prev'] = _v
+    except Exception:
+        pass
+
     st['_probe_n'] = st.get('_probe_n', 0) + 1
     if st['_probe_n'] % every:
         return
     try:
+        alt = (st.get('_alt_hits', 0) / st['_alt_n']) if st.get('_alt_n') else 0.0
+        st['_alt_hits'] = st['_alt_n'] = 0
+        # Remember the worst window of the whole drag, so a short burst is
+        # still reported at release even if it fell between two reports or
+        # scrolled away. A grab that oscillates for twenty frames and then
+        # settles would otherwise leave no trace.
+        if alt > st.get('_alt_peak', 0.0):
+            st['_alt_peak'] = alt
+            st['_alt_peak_at'] = st['_probe_n']
+
         P = sim.positions.to_numpy().astype(np.float64)
         x = P[rows]                                   # (M,4,3)
         Ds = np.stack([x[:, 0] - x[:, 3],
@@ -836,11 +894,98 @@ def _report_grab_state(comp, st, sim, every=20):
         strain = np.sqrt(((s - 1.0) ** 2).sum(axis=1))
         n_inv = int((det <= 0.0).sum())
         print("[GrabState] tets=%d  det(F) min=%.4f max=%.4f  inverted=%d  "
-              "|F-R| max=%.4f mean=%.4f"
+              "|F-R| max=%.4f mean=%.4f  osc=%.0f%%"
               % (len(rows), float(det.min()), float(det.max()), n_inv,
-                 float(strain.max()), float(strain.mean())), flush=True)
+                 float(strain.max()), float(strain.mean()), 100.0 * alt),
+              flush=True)
+
+        # The energy balance over this window. KE is of the undriven
+        # neighbourhood only; drag work is what the actuator put into the
+        # grabbed vertices. Energy created inside the step shows up as KE
+        # rising while drag work stays near zero.
+        _k0 = st.get('_ke_win0', 0.0)
+        _k1 = st.get('_ke_now', 0.0)
+        _wk = st.get('_drag_work', 0.0)
+        _verdict = ''
+        if _k1 - _k0 > max(1e-9, 0.05 * abs(_k0)) and abs(_wk) < 0.2 * (_k1 - _k0):
+            _verdict = '   <-- KE rising, actuator is not supplying it'
+        print("            energy: KE(free) %.5g -> %.5g (peak %.5g), "
+              "drag work %.5g%s"
+              % (_k0, _k1, st.get('_ke_max', 0.0), _wk, _verdict), flush=True)
+        st['_ke_win0'] = _k1
+        st['_ke_max'] = _k1
+        st['_drag_work'] = 0.0
+        # 0.10 rather than 0.25: the headless sweep put a CLEAN run at 0.0 to
+        # 0.1 per cent and the first visibly bad ratio at 9.5 per cent, so a
+        # quarter was set well above the level that already matters.
+        if alt > 0.10:
+            _osc_anatomy(sim, st, rows, F, det)
     except Exception as _e:
         print("[GrabState] skipped (%s)" % _e, flush=True)
+
+
+def _osc_anatomy(sim, st, rows, F, det):
+    """MEASUREMENT. Why is the force reversing, this time?
+
+    Printed only on a report where the grabbed region is actually
+    alternating, so it stays quiet until the bug is live. It is the same
+    backward walk tools/probe_force_origin.py does, from the nodal force to
+    whichever input is flipping its sign:
+
+        shear / vol   the two halves of the stress, so the dominant one shows
+        tr(S)-3       the scalar the volumetric term is proportional to. If
+                      THIS alternates, the element is genuinely swinging
+                      between compressed and expanded.
+        |dR|          how far the rotation moved since the previous report.
+                      2.83 is 2*sqrt(2), exactly a 180 degree flip, which
+                      means the rotation jumped rather than turned and the
+                      force reversal came out of a near-flat element where
+                      the rotation is barely determined.
+        s_min         the smallest singular value, which is what the Irving
+                      clamp holds away from zero. Near zero here with the
+                      clamp on would mean the clamp is set too low.
+    """
+    try:
+        mu = float(sim._mu)
+        lam = float(getattr(sim, '_la_eff', 0.0))
+        clamp = float(getattr(sim, '_sv_clamp', 0.0))
+        U, sv, Vt = np.linalg.svd(F)
+        # Taichi's convention: a proper rotation always, sign carried in the
+        # smallest singular value. Verified in tools/probe_polar_inverted.py.
+        flip = np.linalg.det(U @ Vt) < 0
+        if flip.any():
+            k = np.argmin(sv, axis=1)
+            idx = np.flatnonzero(flip)
+            U[idx, :, k[idx]] *= -1
+            sv[idx, k[idx]] *= -1
+        R = U @ Vt
+        svc = np.maximum(sv, clamp) if clamp > 0.0 else sv
+        trS = svc.sum(axis=1)
+        Fc = U @ (svc[:, :, None] * Vt) if clamp > 0.0 else F
+
+        W = sim._W.to_numpy()[st['watch_tets']].astype(np.float64)
+        B = st['watch_B']
+        P_sh = 2.0 * mu * (Fc - R)
+        P_vo = lam * (trS - 3.0)[:, None, None] * R
+        H_sh = -W[:, None, None] * P_sh @ B.transpose(0, 2, 1)
+        H_vo = -W[:, None, None] * P_vo @ B.transpose(0, 2, 1)
+        mag_sh = np.linalg.norm(H_sh, axis=(1, 2))
+        mag_vo = np.linalg.norm(H_vo, axis=(1, 2))
+        w = int(np.argmax(mag_sh + mag_vo))
+
+        prev = st.get('_R_prev_w')
+        dR = (float(np.linalg.norm(R[w] - prev, 'fro'))
+              if prev is not None and st.get('_w_prev') == w else float('nan'))
+        st['_R_prev_w'], st['_w_prev'] = R[w].copy(), w
+
+        print("            worst tet %d  |shear|=%.4g |vol|=%.4g  "
+              "tr(S)-3=%+.4f  s_min=%+.4f  det=%+.4f  |dR|=%.4f%s"
+              % (int(st['watch_tets'][w]), mag_sh[w], mag_vo[w],
+                 trS[w] - 3.0, float(sv[w].min()), float(det[w]), dR,
+                 '  <-- 180 deg rotation flip' if dR > 2.5 else ''),
+              flush=True)
+    except Exception as _e:
+        print("            anatomy skipped (%s)" % _e, flush=True)
 
 
 def drag_update(comp, camera_comp, camera_transform,
@@ -890,9 +1035,22 @@ def drag_update(comp, camera_comp, camera_transform,
         over = mag > a_max
         if over.any():
             spring[over] *= (a_max / mag[over])[:, None]
+        # Energy the ACTUATOR puts in this frame, measured rather than
+        # assumed: the kinetic energy of the grabbed vertices across the
+        # injection. Needed because the oscillation was observed continuing
+        # while the drag was doing essentially nothing, and "essentially
+        # nothing" has to be a number before it can carry an argument.
+        if '_m_grab' not in st:
+            st['_m_grab'] = sim._masses.to_numpy()[verts].astype(np.float64)
+        _mg = st['_m_grab']
+        _ke0 = 0.5 * float((_mg * (vel[verts].astype(np.float64) ** 2)
+                            .sum(axis=1)).sum())
         accel = spring - c * vel[verts]
         vel[verts] += accel * st['dt']
         sim.velocities.from_numpy(vel)
+        _ke1 = 0.5 * float((_mg * (vel[verts].astype(np.float64) ** 2)
+                            .sum(axis=1)).sum())
+        st['_drag_work'] = st.get('_drag_work', 0.0) + (_ke1 - _ke0)
 
         st['peak_lag'] = max(st.get('peak_lag', 0.0),
                              float(np.abs(goal - pos).max()))
@@ -929,6 +1087,28 @@ def drag_end(comp):
               % (st.get('peak_pull', 0.0), st['a_max'],
                  100.0 * st.get('frames_capped', 0) / st['frames'],
                  st.get('peak_lag', 0.0)), flush=True)
+        # The whole drag in one line, so a burst that fell between two
+        # periodic reports is still on the record.
+        print("[Drag] worst oscillation this grab: osc=%.0f%% (report %d of "
+              "%d)%s"
+              % (100.0 * st.get('_alt_peak', 0.0),
+                 st.get('_alt_peak_at', 0), st.get('_probe_n', 0),
+                 '' if st.get('_alt_peak', 0.0) > 0.10
+                 else '   <-- never oscillated'), flush=True)
+        # Whether the substep trigger actually fired, stated rather than
+        # inferred from behaviour. The first version of this trigger never
+        # fired at all and the only clue was that nothing changed.
+        _s = comp.simulator
+        if getattr(_s, '_adaptive_substeps', 0):
+            _n = getattr(_s, 'substep_frames', 0)
+            print("[Drag] substeps: fired on %d frames, %d extra solves, "
+                  "peak flip-flop count %d (threshold %d)%s"
+                  % (_n, getattr(_s, 'substep_total', 0),
+                     getattr(_s, 'osc_peak', 0), _s._osc_threshold,
+                     '   <-- NEVER FIRED' if _n == 0 else ''), flush=True)
+            _s.substep_frames = 0
+            _s.substep_total = 0
+            _s.osc_peak = 0
     sim = comp.simulator
     fixed = sim._fixed.to_numpy()
     fixed[st['verts']] = st['saved_fixed']

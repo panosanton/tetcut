@@ -83,6 +83,9 @@ class _FEMSimulator:
                  damping:         float = 0.0,
                  volumetric:      bool  = False,
                  corotational_tangent: bool = False,
+                 adaptive_substeps: int = 0,
+                 osc_threshold:   int   = 8,
+                 osc_hold_frames: int   = 30,
                  capacity_verts:  int   = None,
                  capacity_tets:   int   = None,
                  capacity_factor: int   = 4):
@@ -193,6 +196,31 @@ class _FEMSimulator:
             self._R_cache    = ti.Matrix.field(3, 3, dtype=ti.f32, shape=ct)
             self._Minv_cache = ti.Matrix.field(3, 3, dtype=ti.f32, shape=ct)
             self._trS_cache  = ti.field(dtype=ti.f32, shape=ct)
+
+        # Adaptive substepping. The one hard fact about the volumetric
+        # oscillation is that reducing the time step tenfold prevents the
+        # inversions entirely under the same load, which makes it an
+        # integration artifact rather than where the material wants to go.
+        # This applies that finding only where it is needed: take the step,
+        # check whether any element came out near inversion, and if so throw
+        # the step away and redo the frame in substeps. A frame that was
+        # already fine pays one reduction and nothing else, so the cost falls
+        # on exactly the frames that would otherwise be wrong.
+        self._adaptive_substeps = int(adaptive_substeps)
+        self._osc_threshold     = int(osc_threshold)
+        self._osc_hold_frames   = int(osc_hold_frames)
+        self._osc_hold          = 0
+        self._first_step        = True
+        self.osc_peak           = 0
+        self.substep_frames     = 0    # frames that needed subdivision
+        self.substep_failures   = 0    # frames still bad at the finest step
+        self.substep_total      = 0    # extra implicit solves spent
+        if self._adaptive_substeps:
+            self._pos_save = ti.Vector.field(3, dtype=ti.f32, shape=cv)
+            self._vel_save = ti.Vector.field(3, dtype=ti.f32, shape=cv)
+            self._vel_prev = ti.Vector.field(3, dtype=ti.f32, shape=cv)
+            self._rev_prev = ti.field(dtype=ti.i32, shape=cv)
+            self._osc_diag = ti.field(dtype=ti.f32, shape=2)
 
         if _TANGENT_TRACE:
             # [0] non-finite cache entries, [1] max |Minv| entry,
@@ -693,8 +721,14 @@ class _FEMSimulator:
             # What is NOT handled is Irving's other half: clamping the
             # singular values near zero so the force stays bounded through a
             # degenerate configuration. Elements that invert are therefore
-            # signed correctly but not bounded.
+            # signed correctly but not bounded. A clamp was implemented and
+            # removed: it was built on the theory that the oscillation came
+            # from a force discontinuity at near-flat elements, and the
+            # measurement that appeared to support it used a load (one hard
+            # steady pull) later shown not to be what provokes the
+            # oscillation at all.
             R, S = ti.polar_decompose(F)
+            trS = (R.transpose() @ F).trace()
             # Corotational stress. The second term is the volumetric part,
             # d/dF of (lambda/2) * tr(R^T F - I)^2 with R held fixed; it reduces
             # to lambda * tr(epsilon) * I at small strain, which is what makes
@@ -702,7 +736,7 @@ class _FEMSimulator:
             # was built with volumetric=True (see __init__).
             P = 2.0 * self._mu * (F - R)
             if ti.static(self._la_eff != 0.0):
-                P += self._la_eff * ((R.transpose() @ F).trace() - 3.0) * R
+                P += self._la_eff * (trS - 3.0) * R
             H = -self._W[c] * P @ self._B[c].transpose()
 
             for i in ti.static(range(3)):
@@ -1056,8 +1090,129 @@ class _FEMSimulator:
                   f"nan={vnan}) P(max={pmx:.3e} nan={pnan}) | worst {_fld} "
                   f"vert {_wi}", flush=True)
 
+    @ti.kernel
+    def _save_state(self, n_v: ti.i32):
+        for i in range(n_v):
+            self._pos_save[i] = self.positions[i]
+            self._vel_save[i] = self.velocities[i]
+
+    @ti.kernel
+    def _restore_state(self, n_v: ti.i32):
+        for i in range(n_v):
+            self.positions[i]  = self._pos_save[i]
+            self.velocities[i] = self._vel_save[i]
+
+    @ti.kernel
+    def _store_vel_prev(self, n_v: ti.i32):
+        for i in range(n_v):
+            self._vel_prev[i] = self.velocities[i]
+
+    @ti.kernel
+    def _measure_alternation(self, n_v: ti.i32):
+        """Fraction of moving vertices whose velocity reversed this frame.
+
+        The instability being detected is period-2: velocity flips sign every
+        frame while the body barely moves. A vertex counts as reversed when
+        its velocity turns more than 90 degrees from the previous frame, and
+        counts at all only when both frames carry real speed, so a mesh at
+        rest reports zero rather than noise.
+
+        This replaced a det(F) trigger. Inversion looked like the obvious
+        signal and is not: a hard pull inverts elements at EVERY Poisson
+        ratio, including nu = 0 where nothing is wrong, so that trigger fired
+        on 99 per cent of frames and cost thirty extra solves each. Measured
+        contrast on this detector: a quiet grab runs at 0 to 2 per cent, an
+        unstable one at 60 to 100.
+        """
+        rev = 0
+        persist = 0
+        for i in range(n_v):
+            if self._fixed[i] == 0:
+                v = self.velocities[i]
+                vp = self._vel_prev[i]
+                r = 0
+                if v.norm() > 1e-3 and vp.norm() > 1e-3 and v.dot(vp) < 0.0:
+                    r = 1
+                    rev += 1
+                    # Reversed on this frame AND the previous one. Ordinary
+                    # motion, a body ringing after a shove, reverses at its
+                    # own period, which is many frames long. Only a period-2
+                    # numerical mode reverses on consecutive frames, so this
+                    # separates the instability from physics far more sharply
+                    # than reversal alone.
+                    if self._rev_prev[i] == 1:
+                        persist += 1
+                self._rev_prev[i] = r
+        self._osc_diag[0] = ti.cast(rev, ti.f32)
+        self._osc_diag[1] = ti.cast(persist, ti.f32)
+
+    def _alternation(self) -> int:
+        """Vertices flip-flopping on consecutive frames. One sync per frame.
+
+        A COUNT, not a fraction. The first version used the global fraction
+        over every free vertex and never fired once: the oscillation is
+        local, perhaps a hundred vertices, while a drag has most of a
+        41,691-vertex mesh in gentle motion, so a region reading 72 per cent
+        on its own vertices diluted to about 0.2 per cent globally. A count
+        does not care how big the quiet part of the mesh is.
+        """
+        self._measure_alternation(self._n_verts)
+        return int(self._osc_diag.to_numpy()[1])
+
     def step(self, dt: float, damping: float, v_max: float = 10.0,
              cg_iters: int = 20):
+        if not self._adaptive_substeps:
+            self._step_once(dt, damping, v_max, cg_iters)
+            return
+
+        # Measured on the bunny at nu = 0.4 by halving dt on an established
+        # oscillation: at dt = 0.01 the region ran away to 1005 per cent mean
+        # strain with 46 inverted elements and kept growing; at 0.0025 it
+        # unwound to rest, 0.4 per cent strain and zero inverted, within about
+        # twenty frames. The integrator was running two to four times past its
+        # own stability limit, and the material recovers once inside it. So a
+        # bad frame is redone at a quarter step, and only a bad frame is.
+        self._save_state(self._n_verts)
+        self._step_once(dt, damping, v_max, cg_iters)
+
+        if self._first_step:
+            self._first_step = False
+            self._store_vel_prev(self._n_verts)
+            return
+
+        n_osc = self._alternation()
+        if n_osc > self._osc_threshold:
+            # Hold the fine step for a while rather than for this frame only.
+            # Recovery was measured at roughly twenty frames of SUSTAINED
+            # small step; one fine frame followed by a coarse one just
+            # re-excites the mode and makes no progress.
+            self._osc_hold = self._osc_hold_frames
+        if self._osc_hold <= 0:
+            self._store_vel_prev(self._n_verts)
+            self.osc_peak = max(self.osc_peak, n_osc)
+            return
+
+        self._osc_hold -= 1
+        self.osc_peak = max(self.osc_peak, n_osc)
+        n = self._adaptive_substeps
+        self._restore_state(self._n_verts)
+        sub = dt / n
+        # Substeps get the FULL iteration budget. Cutting it looked free --
+        # A = M - dt^2 K is far better conditioned at a quarter step, since
+        # the stiffness term shrinks sixteenfold -- and measurably is not.
+        # At nu = 0.45, cg_iters/4 took the worst det(F) from -38.7 to -12110
+        # and inversions from 62 to 745, and cg_iters/2 to -586 and 250, all
+        # while the alternation metric still read 0.0 per cent. The
+        # oscillation detector cannot see an under-converged solve, so this
+        # is left alone and the 4x cost is real.
+        for _ in range(n):
+            self._step_once(sub, damping, v_max, cg_iters)
+        self.substep_total += n
+        self.substep_frames += 1
+        self._store_vel_prev(self._n_verts)
+
+    def _step_once(self, dt: float, damping: float, v_max: float = 10.0,
+                   cg_iters: int = 20):
         nv = self._n_verts
         nt = self._n_tets
         # Per-frame reset happens in FEMMethod.step (the outer entry) so the

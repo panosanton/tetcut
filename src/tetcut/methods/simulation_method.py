@@ -577,20 +577,30 @@ class FEMMethod(SimulationMethod):
                                     `method._simulator.effective_constants()` to
                                     see what you are actually simulating.
     corotational_tangent
-                   : bool  = False  differentiate the rotation in the implicit
+                   : bool  = True   differentiate the rotation in the implicit
                                     Jacobian instead of holding it at the rest
-                                    shape. The default tangent is 13% wrong at
+                                    shape. The old tangent is 13% wrong at
                                     rest and 37% wrong at a 25 degree rotation;
                                     this one matches a central difference of the
-                                    force to float precision in every state
-                                    tested (tools/verify_corotational_tangent.py).
-                                    Off by default because every published
-                                    result was measured without it. Costs nothing
-                                    measurable, since the solver is launch bound
-                                    rather than arithmetic bound, and it does NOT
-                                    cure locking: it only stops the implicit step
-                                    from overshooting into inverted elements
-                                    under a stiff material.
+                                    force to float precision wherever it is not
+                                    projected (tools/verify_corotational_tangent.py).
+                                    ON by default since it was measured to take
+                                    the reversing fraction from 90.1% to 3.0% at
+                                    nu = 0.45 under a hard sustained pull; costs
+                                    +4.0% per step. Pass False for the tangent
+                                    that every result before that was measured
+                                    with. It does NOT cure locking: it makes a
+                                    tissue-like Poisson ratio usable, not
+                                    correct.
+    tangent_psd    : bool  = True   project that tangent onto the positive
+                                    semi-definite cone per element, so A stays
+                                    SPD and conjugate gradient stays valid.
+                                    Only read when corotational_tangent is on,
+                                    where the unprojected tangent is NOT safe
+                                    to solve with: p^T A p reached -2.65e4 in
+                                    a drag and the mesh was gone that frame.
+                                    Exists as a switch only so the two can be
+                                    measured against each other.
     density        : float = 1000.0 kg/m³ (distributed by tet volume)
     damping        : float = 1.0    velocity damping per second
     gravity        : list  = [0,0,0]
@@ -711,7 +721,8 @@ class FEMMethod(SimulationMethod):
             damping       = float(self._params.get('damping', 1.0)),
             volumetric    = bool(self._params.get('volumetric', False)),
             corotational_tangent = bool(
-                self._params.get('corotational_tangent', False)),
+                self._params.get('corotational_tangent', True)),
+            tangent_psd   = bool(self._params.get('tangent_psd', True)),
             adaptive_substeps = int(
                 self._params.get('adaptive_substeps', 0)),
             osc_threshold = int(self._params.get('osc_threshold', 8)),
@@ -737,7 +748,10 @@ class FEMMethod(SimulationMethod):
         # Say which Jacobian is in the solver, for the same reason the material
         # is announced: the difference is invisible until something diverges.
         if self._simulator._corotational_tangent:
-            print('[FEM] tangent: corotational (dR/dF included)')
+            print('[FEM] tangent: corotational (dR/dF included), PSD '
+                  'projection %s'
+                  % ('ON' if self._simulator._tangent_psd
+                     else 'OFF -- A may be indefinite, CG is not valid'))
         if self._simulator._adaptive_substeps:
             print('[FEM] adaptive substeps: %dx, held %d frames, when more '
                   'than %d vertices flip-flop on consecutive frames'

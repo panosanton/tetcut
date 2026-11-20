@@ -145,7 +145,7 @@ class TaichiSimulationComponent(Component):
         # method.initialize(). The component models the spring-mass
         # vocabulary explicitly; this is how FEM-only keys reach the method
         # (young_modulus, poisson_ratio, density, volumetric,
-        # corotational_tangent, cg_iters).
+        # corotational_tangent, tangent_psd, cg_iters).
         self.extra_params     = {}
 
         # One-shot cut (C key) — kept for testing
@@ -611,8 +611,8 @@ class TaichiSimulationSystem(System):
             print(f"[Drag] mode = {nxt}  ({_DRAG_DESC[nxt]})")
         self._m_prev = m_now
 
-        # K halves the time step, L restores it. The point is to change dt on
-        # an ALREADY-ESTABLISHED oscillation, so nothing about provoking it
+        # '[' halves the time step, ']' restores it. The point is to change dt
+        # on an ALREADY-ESTABLISHED oscillation, so nothing about provoking it
         # differs between the two readings. Launching with a smaller
         # --time-step does not answer the same question: a smaller step also
         # delivers less simulated time per second of dragging, so failing to

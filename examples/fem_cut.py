@@ -191,19 +191,40 @@ def main():
     # the thesis reports that a correct tangent does NOT fix the resulting
     # overshoot, so this is background, not the cause.
     #
-    # --corotational-tangent differentiates the rotation too, which makes the
-    # operator exact to float precision in every state tested. It is off by
-    # default because every published result was measured without it. It costs
-    # nothing measurable (-0.1% in tools/bench_tangent_ballast.py, well inside
-    # pass-to-pass drift) because the solver is launch bound, not arithmetic
-    # bound. It does NOT cure locking: nu=0.45 becomes usable, not correct.
+    # The corotational tangent differentiates the rotation too, which makes
+    # the operator exact to float precision wherever it is not projected. It is
+    # ON by default since it was measured to take the reversing fraction from
+    # 90.1% to 3.0% at nu=0.45 under a hard sustained pull, with the worst
+    # det(F) from -20.9 to -3.0. It costs +4.0% per step. It does NOT cure
+    # locking: nu=0.45 becomes usable, not correct.
+    #
+    # --corotational-tangent is kept as an accepted no-op so older commands
+    # and scripts still run; --no-corotational-tangent restores the tangent
+    # every result before this was measured with.
     parser.add_argument('--corotational-tangent', dest='corotational_tangent',
-                        action='store_true', default=False,
-                        help='Include dR/dF in the implicit Jacobian. Off by '
-                             'default. Costs nothing measurable and stops the '
-                             'implicit step overshooting into inverted '
-                             'elements under a stiff material; does not fix '
-                             'locking. Try it with --volumetric.')
+                        action='store_true', default=True,
+                        help='Include dR/dF in the implicit Jacobian. Now the '
+                             'default, so this flag changes nothing; kept so '
+                             'existing commands still run.')
+    parser.add_argument('--no-corotational-tangent', dest='corotational_tangent',
+                        action='store_false',
+                        help='Hold the rotation at the rest shape in the '
+                             'implicit Jacobian, which is what every result '
+                             'before the oscillation work was measured with. '
+                             'Expect the volumetric term to oscillate at a '
+                             'Poisson ratio of 0.4 or above.')
+    # The exact tangent on its own is NOT safe to solve with: it has negative
+    # eigenvalues wherever an element is in compression, which makes
+    # A = M - dt^2 K indefinite and conjugate gradient invalid. Measured in
+    # use: p^T A p = -2.65e4 at frame 416 of a drag, mesh gone that frame.
+    # The projection removes exactly those eigenvalues and is on by default;
+    # this flag turns it off so the two can be compared.
+    parser.add_argument('--no-tangent-psd', dest='tangent_psd',
+                        action='store_false', default=True,
+                        help='Do NOT project the corotational tangent onto '
+                             'the positive semi-definite cone. Measurement '
+                             'only: without the projection A can be '
+                             'indefinite and CG breaks down.')
     # The one hard fact about the volumetric oscillation: a tenfold smaller
     # time step prevents the inversions entirely under the same load, which
     # makes them an integration artifact rather than where the material wants
@@ -480,6 +501,7 @@ def main():
         'poisson_ratio': args.poisson_ratio,
         'volumetric':    args.volumetric,
         'corotational_tangent': args.corotational_tangent,
+        'tangent_psd':       args.tangent_psd,
         'adaptive_substeps': args.adaptive_substeps,
         'osc_threshold':     args.osc_threshold,
         'osc_hold_frames':   args.osc_hold_frames,

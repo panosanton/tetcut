@@ -10,10 +10,17 @@ launches rather than flops, and the GPU is largely idle. If that holds, the
 missing term is close to free and the expensive part of a proper fix is
 Newton iteration (more solves, more launches), not the better tangent.
 
-This measures it instead of arguing it. `tangent_ballast=True` performs the
-dR/dF-shaped work in every CG iteration and the once-per-step rotation cache
-that a real implementation needs, then multiplies the result by a runtime
-zero so nothing moves. Identical answers, honest cost.
+This measures it instead of arguing it. The name is historical: the second
+configuration began as ballast, dR/dF-shaped work multiplied by a runtime
+zero, and is now the real `corotational_tangent=True` path, including the
+once-per-step SVD and the positive semi-definite projection built on it. So
+the number is the price of the tangent actually shipped, not of a stand-in.
+
+That matters for one figure in particular. The ballast version measured
+-0.1 per cent, inside pass-to-pass drift, and that was quoted as the cost of
+the tangent. The real path replaces a polar decomposition and a 3x3 inverse
+with an SVD and three outer products, and measures about +4 per cent. Still
+affordable, no longer free.
 
 Both orders are timed, because the first simulator built in a process pays
 JIT costs the second does not, and thermal drift favours whichever runs
@@ -94,12 +101,13 @@ def main():
     print('overhead %+.3f ms  (%+.1f%%)' % (g - b, 100.0 * (g - b) / b))
     print()
     if abs(g - b) / b < 0.05:
-        print('Under 5%%: the arithmetic disappears into the idle time the')
+        print('Under 5 per cent: mostly absorbed by the idle time the')
         print('flat-scaling result predicts. A correct tangent is affordable,')
         print('and the cost of a proper fix is Newton iteration, not this.')
     else:
-        print('Over 5%%: this term is NOT free, so the launch-bound reading')
-        print('does not extend this far and a correct tangent has a real price.')
+        print('Over 5 per cent: this term is NOT free, so the launch-bound')
+        print('reading does not extend this far and a correct tangent has a')
+        print('real price.')
 
 
 if __name__ == '__main__':

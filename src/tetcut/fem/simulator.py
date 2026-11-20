@@ -62,6 +62,13 @@ _FORCE_TRACE = ('--force-trace' in sys.argv)
 # candidate causes and they produce different lines, so one run separates them.
 _TANGENT_TRACE = ('--tangent-trace' in sys.argv)
 
+# Lower bound on the eigenvalues of tr(S) I - S under the PSD projection in
+# _cache_tangent, which bounds the inverse at 1/_P_FLOOR. Only binds in strong
+# tension, where the eigenvalue argument permits an arbitrarily small pairwise
+# sum of singular values and would let the dR term run away on a needle. 1.0
+# is half the rest value of 2.0, so it never binds on a healthy element.
+_P_FLOOR = 1.0
+
 
 @ti.data_oriented
 class _FEMSimulator:
@@ -82,7 +89,8 @@ class _FEMSimulator:
                  gravity:         np.ndarray,
                  damping:         float = 0.0,
                  volumetric:      bool  = False,
-                 corotational_tangent: bool = False,
+                 corotational_tangent: bool = True,
+                 tangent_psd:     bool  = True,
                  adaptive_substeps: int = 0,
                  osc_threshold:   int   = 8,
                  osc_hold_frames: int   = 30,
@@ -146,15 +154,29 @@ class _FEMSimulator:
         # The system matrix depends only on the element, not on the
         # perturbation direction, so its inverse is formed ONCE per element
         # per step and reused across all twelve directions. That is what makes
-        # it affordable: the arithmetic measured at -0.1 per cent against
-        # run-to-run drift of 25 per cent (tools/bench_tangent_ballast.py).
+        # it affordable: +4.0 per cent per step on 48,384 tets, 24.481 ms to
+        # 25.472 ms (tools/bench_tangent_ballast.py).
+        #
+        # ON BY DEFAULT since the oscillation work. It takes the reversing
+        # fraction under a hard sustained pull from 90.1 per cent to 3.0 per
+        # cent at nu = 0.45 and from 9.6 to 0.8 at nu = 0.4, with the worst
+        # det(F) from -20.9 to -3.0 (tools/probe_poisson_threshold.py). Pass
+        # corotational_tangent=False for the tangent every result before that
+        # was measured with.
         #
         # CAUTION: the default tangent is deliberately positive semi-definite,
         # which is what guarantees A = M - dt^2 K is SPD and CG is valid. The
-        # true corotational tangent carries no such guarantee. Check
-        # test_stiffness_is_positive_definite_on_the_free_dofs before trusting
-        # this at a given configuration.
+        # true corotational tangent carries no such guarantee.
         self._corotational_tangent = bool(corotational_tangent)
+        # ... which is what `tangent_psd` restores: a per-element projection
+        # onto the positive semi-definite cone, derived and checked against
+        # finite differences in tools/derive_psd_projection.py. Not optional
+        # in practice -- without it the same pull inverts a quarter of the
+        # mesh to det(F) = -5.6e6, because CG truncates on its first iteration
+        # and returns its initial guess. The switch exists so the two can be
+        # measured against each other, which is what
+        # tests/test_tangent_psd_projection.py does.
+        self._tangent_psd = bool(tangent_psd)
 
         self._gravity = gravity.astype(np.float32)
         self._damping = float(damping)
@@ -794,18 +816,81 @@ class _FEMSimulator:
                 self.positions[verts[i]] - self.positions[verts[3]]
                 for i in range(3)
             ])
-            R, S = ti.polar_decompose(Ds @ self._B[c])
-            trS = S[0, 0] + S[1, 1] + S[2, 2]
-            M = trS * ti.Matrix.identity(ti.f32, 3) - S
-            # The eigenvalues of M are the PAIRWISE SUMS of the singular
-            # values, so it goes singular when two of them sum to zero --
-            # reachable once an element inverts. Minv = 0 there makes dR = 0,
-            # which degrades exactly to the default tangent rather than to a
-            # wrong answer.
-            d = M.determinant()
-            scale = ti.max(1.0, ti.abs(trS)) ** 3
-            ok = ti.abs(d) > 1e-6 * scale
-            Mi = M.inverse() if ok else ti.Matrix.zero(ti.f32, 3, 3)
+            # ti.svd, not ti.polar_decompose, because the projection below
+            # needs the eigenvectors of S and not just S itself. This is not
+            # an extra cost: Taichi implements polar_decompose by calling its
+            # own svd and multiplying the factors back together.
+            #
+            # Contract, pinned in tools/probe_taichi_svd.py: F = U sig V^T
+            # with det(U) = det(V) = +1 always, singular values descending,
+            # and the sign of det(F) absorbed into sig[2,2]. So R = U V^T is a
+            # proper rotation even on an inverted element, S = V sig V^T, and
+            # the columns of V are the eigenvectors of S with eigenvalues sig.
+            U, sig, V = ti.svd(Ds @ self._B[c])
+            R = U @ V.transpose()
+            s = ti.Vector([sig[0, 0], sig[1, 1], sig[2, 2]])
+            trS = s[0] + s[1] + s[2]
+            # M = tr(S) I - S, whose eigenvalues are the PAIRWISE SUMS
+            # p_i = s_j + s_k, with eigenvectors the columns of V. Building
+            # its inverse from that spectrum rather than calling .inverse()
+            # is what makes the projection a single max().
+            #
+            # WHY A CLAMP. dP/dF decomposes into three scaling modes, three
+            # flip modes at 2mu, and three TWIST modes, one per eigenvector of
+            # M, whose eigenvalues are
+            #
+            #     2mu - (2/p_i) * (2mu - lambda*(tr(S) - 3))
+            #
+            # and only these can be negative. A negative one makes
+            # A = M - dt^2 K indefinite and conjugate gradient invalid, which
+            # is what was measured: p^T A p = -2.65e4 at frame 416 of a drag,
+            # mesh gone in that frame. Since each twist mode is governed by
+            # exactly one eigenvalue of M, raising p_i to the point where its
+            # mode reaches zero IS the full analytic eigenvalue projection of
+            # Teran et al. (2005), with no 9x9 eigendecomposition anywhere.
+            #
+            # WHERE THE THRESHOLD IS. Writing K = 2mu - lambda*(tr(S) - 3),
+            # the mode is non-negative when p_i >= K/mu. The deviatoric-only
+            # result quoted in the literature, p >= 2, is the lambda = 0 case
+            # of this and is NOT sufficient here: at nu = 0.4 it leaves a
+            # relative eigenvalue of -1.8 behind, at nu = 0.45 -2.3, measured
+            # over 2000 random deformation gradients per ratio in
+            # tools/derive_psd_projection.py. Those are precisely the ratios
+            # that break, so the textbook clamp would have looked like a fix
+            # and fixed nothing.
+            #
+            # THE FLOOR. K/mu goes non-positive in strong tension, where every
+            # mode is already positive and no clamp is needed, but p_i can
+            # still be near zero there (a needle), which would send Minv to
+            # infinity. _P_FLOOR bounds Minv at 1/_P_FLOOR regardless.
+            #
+            # COST IN ACCURACY: none at all where the exact tangent was
+            # already definite (rest, stretch, rotation reproduce it to
+            # 0.0 per cent), degrading toward the default dR = 0 tangent only
+            # in compression and inversion, where the exact one could not be
+            # used at all.
+            Mi = ti.Matrix.zero(ti.f32, 3, 3)
+            projected = 0
+            if ti.static(self._tangent_psd):
+                K = 2.0 * self._mu - self._la_eff * (trS - 3.0)
+                p_lo = ti.max(K / self._mu, _P_FLOOR)
+                for i in ti.static(range(3)):
+                    vi = ti.Vector([V[0, i], V[1, i], V[2, i]])
+                    p_i = trS - s[i]
+                    if p_i < p_lo:
+                        projected = 1
+                    Mi += (1.0 / ti.max(p_i, p_lo)) * vi.outer_product(vi)
+            else:
+                # Exact, unprojected -- kept only so the two can be measured
+                # against each other. M goes singular when two singular values
+                # sum to zero, reachable once an element inverts; Minv = 0
+                # there degrades to the default tangent rather than to a wrong
+                # answer, but says nothing about definiteness.
+                M = trS * ti.Matrix.identity(ti.f32, 3) - V @ sig @ V.transpose()
+                d = M.determinant()
+                scale = ti.max(1.0, ti.abs(trS)) ** 3
+                if ti.abs(d) > 1e-6 * scale:
+                    Mi = M.inverse()
             self._R_cache[c]    = R
             self._trS_cache[c]  = trS
             self._Minv_cache[c] = Mi
@@ -825,7 +910,7 @@ class _FEMSimulator:
                 if nbad > 0:
                     self._tan_diag[0] += 1.0
                 ti.atomic_max(self._tan_diag[1], worst)
-                if not ok:
+                if projected == 1:
                     self._tan_diag[2] += 1.0
 
     @ti.kernel
@@ -851,7 +936,7 @@ class _FEMSimulator:
         if not bad and self._tan_frame % 60 != 0:
             return
         print('[TangentTrace] frame %d: cache nan=%d maxMinv=%.3e '
-              'singular_guard=%d | pAp neg=%d min=%.4g%s'
+              'psd_projected=%d | pAp neg=%d min=%.4g%s'
               % (self._tan_frame, int(d[0]), d[1], int(d[2]), int(d[3]),
                  d[4],
                  '   <-- INDEFINITE, solve truncated' if d[3] > 0 else ''),

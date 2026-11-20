@@ -32,6 +32,14 @@ Metrics, per configuration:
                 a number near one. This is the period-2 signature seen by
                 pausing and single-stepping, turned into a scalar.
 
+                It must be read alongside min det(F), because it can be
+                fooled by a WORSE failure: the unprojected corotational
+                tangent reports a lower alternation than the default one at
+                nu = 0.45 while inverting a quarter of the mesh to
+                det(F) = -5.6e6. A mesh flying apart is not oscillating. Low
+                alternation only means stability when the determinants are
+                also sane.
+
 A note on cost. Each Poisson ratio needs its own simulator, because mu and
 lambda are baked into the compiled kernel as constants, so the sweep pays one
 kernel compile per ratio regardless of mesh size. Expect a few minutes of
@@ -107,6 +115,8 @@ def run(nu, frames, push, quiet=False):
 
     sim = fk.make_sim(verts, tets, young_modulus=E_MOD, poisson_ratio=nu,
                       density=DENSITY, fixed=fixed, volumetric=True,
+                      corotational_tangent=run.corot,
+                      tangent_psd=run.psd,
                       adaptive_substeps=run.substeps,
                       osc_threshold=run.osc_threshold)
     n_v, n_t = len(verts), len(tets)
@@ -172,6 +182,18 @@ def main():
                          'before-and-after.')
     ap.add_argument('--osc-threshold', dest='osc_threshold', type=float,
                     default=0.2)
+    ap.add_argument('--corotational-tangent', dest='corot',
+                    action='store_true', default=False,
+                    help='differentiate the rotation in the implicit '
+                         'Jacobian. Run the sweep with and without, same '
+                         'seed mesh, same pull: that is the before-and-after '
+                         'for the tangent fix.')
+    ap.add_argument('--no-tangent-psd', dest='psd', action='store_false',
+                    default=True,
+                    help='skip the positive semi-definite projection of that '
+                         'tangent. Expected to be WORSE than either other '
+                         'configuration, because CG truncates on the first '
+                         'iteration and returns its initial guess.')
     ap.add_argument('--push', type=float, default=8.0,
                     help='how far INTO the body the goal sits, in -x units. '
                          'Must be large enough to SATURATE the a_max cap, or '
@@ -185,6 +207,8 @@ def main():
     run.mesh = bunny()
     run.substeps = args.substeps
     run.osc_threshold = args.osc_threshold
+    run.corot = args.corot
+    run.psd = args.psd
     print('  %d verts / %d tets\n'
           % (len(run.mesh.vertices), len(run.mesh.tetrahedra)), flush=True)
 
@@ -201,6 +225,10 @@ def main():
     print('adaptive substeps: %s'
           % ('%dx above osc = %g'
              % (args.substeps, args.osc_threshold) if args.substeps else 'OFF'))
+    print('tangent: %s'
+          % ('corotational, PSD projection %s'
+             % ('ON' if args.psd else 'OFF') if args.corot
+             else 'default (rotation held at the rest shape)'))
     print('force-mode pull, k = %g capped at %g, goal %g into the body\n'
           % (K_ACCEL, A_MAX, args.push), flush=True)
     print('%8s %10s %12s %10s %13s %8s %9s %8s'
@@ -211,7 +239,12 @@ def main():
         ratio = 2.0 * nu / (1.0 - 2.0 * nu) if nu < 0.5 else float('inf')
         d, inv, alt, cap, sub, extra, fails = run(nu, args.frames, push)
         flag = ''
-        if inv > 0:
+        # Order matters: a blown-up mesh reports LOW alternation, so the
+        # determinant has to be checked before the oscillation metric is
+        # allowed to say anything reassuring.
+        if d < -100.0:
+            flag = '  <-- DIVERGED, alternation is meaningless here'
+        elif inv > 0:
             flag = '  <-- inverts'
         elif alt > 0.25:
             flag = '  <-- oscillates'
@@ -224,6 +257,8 @@ def main():
     print('\nalternation is the fraction of frames a grabbed vertex reverses')
     print('direction along the push axis. Near zero is a body that settles;')
     print('near one is the period-2 overshoot seen by single-stepping.')
+    print('Read it with min det(F): a mesh that has flown apart reports a LOW')
+    print('alternation, so the metric only means stability when det(F) is sane.')
 
 
 if __name__ == '__main__':

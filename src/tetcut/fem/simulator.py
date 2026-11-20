@@ -88,7 +88,7 @@ class _FEMSimulator:
                  density:         float,
                  gravity:         np.ndarray,
                  damping:         float = 0.0,
-                 volumetric:      bool  = False,
+                 volumetric:      bool  = True,
                  corotational_tangent: bool = True,
                  tangent_psd:     bool  = True,
                  adaptive_substeps: int = 0,
@@ -115,7 +115,7 @@ class _FEMSimulator:
                               ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio)))
         self._density = float(density)
 
-        # Volumetric (lambda) term, off by default.
+        # Volumetric (lambda) term, ON by default.
         #
         # Historically `_la` was computed here and never used: the stress was
         # P = 2 mu (F - R) with no volumetric term, which is the lambda = 0 case
@@ -125,12 +125,23 @@ class _FEMSimulator:
         # realised constants were nu_eff = 0 and E_eff = E / (1 + nu) for every
         # value of the argument.
         #
-        # `volumetric=True` adds the term and realises the requested (E, nu).
-        # It defaults to False so existing results stay reproducible, and
-        # because linear tetrahedra lock volumetrically as nu approaches 0.5:
-        # enabling it with a tissue-like nu will stiffen the mesh artificially
-        # unless a mixed or stabilised formulation is adopted. Measure before
-        # switching it on -- `_effective_constants()` reports what you get.
+        # `volumetric=True` adds the term and realises the requested (E, nu),
+        # measured exactly: nu_eff comes back 0.3000, 0.4500 and 0.4900 for
+        # those requests, from zero lateral traction under a homogeneous
+        # strain (tools/probe_poisson_visible.py).
+        #
+        # ON BY DEFAULT since the oscillation was closed. It was off while the
+        # period-two instability made a ratio of 0.4 or above unusable, which
+        # was an integrator stability limit and not a property of the term;
+        # the PSD-projected tangent above removes it.
+        #
+        # What it does NOT fix is locking. Linear tetrahedra cannot represent
+        # near-incompressible motion, so a confined deformation comes out
+        # artificially stiff: the same bar that measures nu_eff = 0.49 as a
+        # material behaves like 0.59 when both ends are pinned. That is the
+        # element, and it needs a mixed or stabilised formulation.
+        # `_effective_constants()` reports what the material is; only a
+        # measurement reports what the mesh does with it.
         self._volumetric = bool(volumetric)
         self._la_eff     = self._la if self._volumetric else 0.0
         # Rotation derivative in the Jacobian, off by default.

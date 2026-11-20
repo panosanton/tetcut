@@ -212,13 +212,15 @@ def make_sim(verts, tets, young_modulus=1.0e5, poisson_ratio=0.3,
     Build a simulator with capacity equal to the mesh (nothing here cuts, so
     the usual 4x headroom would only waste memory across a parametrised run).
 
-    `corotational_tangent` defaults to False here while the production default
-    is True. That is deliberate, not drift: several tests exist to document
+    `corotational_tangent` and `volumetric` both default to False here while
+    the production defaults are True. That is deliberate, not drift: several tests exist to document
     the properties of the rest-shape tangent (its 13 per cent error at rest,
     its spurious response to a rigid rotation, the cantilever creep that
     follows), and those measurements are about that operator specifically.
     Tests about the shipped tangent pass True explicitly -- see
-    test_tangent_psd_projection.py.
+    test_tangent_psd_projection.py. The same holds for `volumetric`: the
+    material tests assert that the Poisson ratio is inert without the lambda
+    term and realised with it, so each passes the flag it is about.
     """
     n = len(verts)
     if fixed is None:

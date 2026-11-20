@@ -557,23 +557,29 @@ class FEMMethod(SimulationMethod):
                                     If you raise poisson_ratio without also
                                     setting volumetric=True, the realised modulus
                                     becomes young_modulus/(1+poisson_ratio).
-    poisson_ratio  : float = 0.0    Poisson ratio. 0 = no Poisson effect, 0.5 = the
-                                    incompressible limit. WITH volumetric=False
-                                    (the default) this does NOT control
-                                    compressibility: the stress has no volumetric
-                                    term, so the realised Poisson ratio is 0 for
-                                    any value here and this parameter only
+    poisson_ratio  : float = 0.3    Poisson ratio. 0 = no Poisson effect, 0.5 = the
+                                    incompressible limit. Realised exactly with
+                                    volumetric=True (the default): nu_eff
+                                    measures 0.3000, 0.4500 and 0.4900 for those
+                                    requests. With volumetric=False it does NOT
+                                    control compressibility at all and only
                                     rescales stiffness via mu = E/(2(1+nu)).
-                                    The default is 0 so that the stated
-                                    parameters match the simulated material;
-                                    see the note below the table.
-    volumetric     : bool  = False  add the lambda term so (young_modulus,
+                                    0.3 is the default because locking makes it
+                                    only about 3% too stiff against the
+                                    analytical cantilever, where 0.45 is 26% and
+                                    0.49 is 64% (thesis Table 6.7). Those ratios
+                                    are stable since the tangent fix; what is
+                                    left is the element, not the integrator.
+    volumetric     : bool  = True   add the lambda term so (young_modulus,
                                     poisson_ratio) are realised as requested.
-                                    Off by default: existing results were all
-                                    measured without it, and linear tetrahedra
-                                    lock volumetrically as the Poisson ratio
-                                    approaches 0.5, so a tissue-like value will
-                                    stiffen the mesh artificially. Call
+                                    ON by default since the period-two
+                                    instability that made 0.4 and above unusable
+                                    was closed; that was an integrator stability
+                                    limit, not a property of this term. It does
+                                    NOT fix locking: linear tetrahedra come out
+                                    artificially stiff in confined deformation,
+                                    so a tissue-like ratio is usable rather than
+                                    correct. Call
                                     `method._simulator.effective_constants()` to
                                     see what you are actually simulating.
     corotational_tangent
@@ -715,11 +721,11 @@ class FEMMethod(SimulationMethod):
             fixed_mask    = fixed_mask,
             young_modulus = float(self._params.get('young_modulus',
                                                    _DEFAULT_YOUNG_MODULUS)),
-            poisson_ratio = float(self._params.get('poisson_ratio', 0.0)),
+            poisson_ratio = float(self._params.get('poisson_ratio', 0.3)),
             density       = float(self._params.get('density', 1000.0)),
             gravity       = gravity,
             damping       = float(self._params.get('damping', 1.0)),
-            volumetric    = bool(self._params.get('volumetric', False)),
+            volumetric    = bool(self._params.get('volumetric', True)),
             corotational_tangent = bool(
                 self._params.get('corotational_tangent', True)),
             tangent_psd   = bool(self._params.get('tangent_psd', True)),
@@ -734,7 +740,7 @@ class FEMMethod(SimulationMethod):
         # than requested, which is invisible in the output and was missed for
         # months; a one-line report at setup makes it impossible to miss again.
         _eff = self._simulator.effective_constants()
-        _req_nu = float(self._params.get('poisson_ratio', 0.0))
+        _req_nu = float(self._params.get('poisson_ratio', 0.3))
         if not _eff['volumetric'] and _req_nu != 0.0:
             print('[FEM] material: requested E=%.4g nu=%.3g, REALISED E=%.4g nu=0 '
                   '(no volumetric term; pass volumetric=True to honour nu)'

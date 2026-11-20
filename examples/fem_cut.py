@@ -147,16 +147,20 @@ def main():
                              'Kept for '
                              'A/B only; see thesis-report/TODO.md TODO-HINGE.')
     # --- material -------------------------------------------------------
-    # The delivered default realises nu = 0: the stress is P = 2 mu (F - R)
-    # with no volumetric term, so a supplied Poisson ratio only rescales
-    # stiffness and the body has no Poisson effect at all. It does not bulge
-    # when squeezed or thin when stretched.
+    # The volumetric (lambda) term is ON by default, so (E, nu) are realised
+    # as supplied. nu_eff measures 0.3000, 0.4500 and 0.4900 for those
+    # requests, from zero lateral traction under a homogeneous strain
+    # (tools/probe_poisson_visible.py). Without it the stress is
+    # P = 2 mu (F - R), the Poisson ratio is inert, and the body has no
+    # Poisson effect at all: it does not bulge when squeezed or thin when
+    # stretched.
     #
-    # --volumetric adds the lambda term, so (E, nu) are realised as supplied.
-    # The term is implemented and verified; it is off by default because
-    # linear tetrahedra lock volumetrically near the incompressible limit.
-    # Measured cost against the analytical cantilever deflection, finest mesh
-    # (thesis Table 6.7):
+    # The ratio DEFAULTS TO 0.3 rather than a tissue-like value, and the
+    # reason is locking, not stability. The period-two instability that made
+    # 0.4 and above unusable is closed (PSD-projected tangent), but linear
+    # tetrahedra still cannot represent near-incompressible motion, and that
+    # cost is measured against the analytical cantilever deflection on the
+    # finest mesh (thesis Table 6.7):
     #
     #     nu = 0.0    0.812   baseline, no Poisson effect
     #     nu = 0.3    0.788   3% penalty      <- a real Poisson effect, cheap
@@ -164,19 +168,29 @@ def main():
     #     nu = 0.49   0.290   64% penalty, 2.8x too stiff
     #
     # So 0.3 buys genuine volumetric coupling for almost nothing, while
-    # tissue-like 0.45 to 0.5 needs a mixed or stabilised element formulation
-    # that this work does not implement. Those numbers are from a STATIC
-    # cantilever; nothing has yet measured what the term does across a cut.
-    parser.add_argument('--volumetric', action='store_true', default=False,
+    # tissue-like 0.45 to 0.5 is now stable but 26 to 64 per cent too stiff,
+    # and closing that needs a mixed or stabilised element formulation this
+    # work does not implement. Those numbers are from a STATIC cantilever;
+    # nothing has yet measured what the term does across a cut.
+    parser.add_argument('--volumetric', action='store_true', default=True,
                         help='Add the volumetric (lambda) stress term so the '
-                             'Poisson ratio is actually realised. Off by '
-                             'default: linear tets lock as nu approaches 0.5. '
-                             'At nu=0.3 the penalty is about 3 percent.')
+                             'Poisson ratio is actually realised. Now the '
+                             'default, so this flag changes nothing; kept so '
+                             'existing commands still run.')
+    parser.add_argument('--no-volumetric', dest='volumetric',
+                        action='store_false',
+                        help='Drop the volumetric term, which makes the '
+                             'Poisson ratio inert (nu_eff = 0) and the '
+                             'realised modulus 2*mu. This is the material '
+                             'every result up to the oscillation fix was '
+                             'measured with.')
     parser.add_argument('--poisson-ratio', dest='poisson_ratio', type=float,
-                        default=0.0,
-                        help='Poisson ratio (default: 0.0). INERT unless '
-                             '--volumetric is passed, in which case it only '
-                             'rescales stiffness. Try 0.3 with --volumetric.')
+                        default=0.3,
+                        help='Poisson ratio (default: 0.3, realised exactly, '
+                             'about 3 percent too stiff from locking). 0.45 is '
+                             'stable since the tangent fix but 26 percent too '
+                             'stiff; 0.49 is 64 percent. INERT under '
+                             '--no-volumetric.')
     parser.add_argument('--young-modulus', dest='young_modulus', type=float,
                         default=None,
                         help='Young modulus in Pa (default: 3.5714e4, the '

@@ -203,7 +203,7 @@ def main():
         print('is provably definite, so this is float32 loss of orthogonality,')
         print('and under the previous guard each of those iterations produced')
         print('alpha = rz / 1e-30. That is the breakdown mechanism, and the')
-        print('truncation now in _pcg_update_step addresses it.')
+        print('truncation now in _cg_iter addresses it.')
     else:
         print('p^T A p stayed positive in every configuration tested.')
         print('Read the diverged column before concluding anything: if')

@@ -953,12 +953,105 @@ class _FEMSimulator:
                  '   <-- INDEFINITE, solve truncated' if d[3] > 0 else ''),
               flush=True)
 
+    @ti.func
+    def _tet_jacobian(self, c: ti.i32, dv, dt: ti.f32):
+        """-dt^2 times element c's contribution to K @ dv, as a 4x3 block of
+        nodal vectors in the element's own node order.
+
+        Lifted out of _matmul on 2026-11-21 so the tangent exists in exactly
+        one place: _matmul and the fused _cg_iter both inline this. ti.func is
+        inlined, so the call costs nothing and the parallel loop stays with
+        the caller. `dv` is the caller's 3x3 of edge velocity differences,
+        which is why this body has no side effects and can be shared.
+        """
+        W_c = self._W[c]
+        B_c = self._B[c]
+        # Per-element quantities, formed once rather than once per direction.
+        Rc = ti.Matrix.identity(ti.f32, 3)
+        Minv = ti.Matrix.zero(ti.f32, 3, 3)
+        trS_m3 = 0.0
+        if ti.static(self._corotational_tangent):
+            Rc = self._R_cache[c]
+            Minv = self._Minv_cache[c]
+            trS_m3 = self._trS_cache[c] - 3.0
+        # Local accumulator so the caller issues one atomic per (node, axis)
+        # instead of nine per direction, all of which used to target the same
+        # address. Measured as no faster on its own, because the GPU is idle
+        # waiting on Python-side dispatch, but it is strictly less work and it
+        # is what makes this body side-effect free.
+        acc = ti.Matrix.zero(ti.f32, 4, 3)
+        for u in ti.static(range(4)):
+            for d in ti.static(range(3)):
+                dD = ti.Matrix.zero(ti.f32, 3, 3)
+                if ti.static(u == 3):
+                    for j in ti.static(range(3)):
+                        dD[d, j] = -1
+                else:
+                    dD[d, u] = 1
+                dF = dD @ B_c
+                # Jacobian of the stress with the rotation held fixed at
+                # R = I, matching how this matrix has always been built
+                # (from rest shape only, so it stays constant across the
+                # solve). The volumetric part is then lambda * tr(dF) * I.
+                # Both terms are positive semi-definite, so A = M - dt^2 K
+                # stays symmetric positive definite and CG remains valid.
+                dP = 2.0 * self._mu * dF
+                if ti.static(self._la_eff != 0.0):
+                    dP += self._la_eff * dF.trace() * ti.Matrix.identity(ti.f32, 3)
+                if ti.static(self._corotational_tangent):
+                    # dR/dF, the term the default tangent drops.
+                    #   (tr(S) I - S) w = axial(R^T dF - dF^T R)
+                    #   dR = R [w]x
+                    # Scale the axial vector correctly or the whole term
+                    # reads as a no-op: 2x too large leaves the tangent
+                    # error IDENTICAL to applying no correction, and 2x
+                    # too small leaves it exactly halved. Neither looks
+                    # like a wrong answer. Verified numerically in
+                    # tools/verify_corotational_tangent.py, not by eye.
+                    R_dF = Rc.transpose() @ dF
+                    # Ax is ALREADY antisymmetric, so its axial vector
+                    # is read straight off: no factor of 2 to undo here.
+                    # (The numpy derivation halves, because it forms
+                    # A[2,1] - A[1,2], which doubles. Carrying that 0.5
+                    # across halved the correction and halved the error
+                    # instead of removing it.)
+                    Ax = R_dF - R_dF.transpose()
+                    axl = ti.Vector([Ax[2, 1], Ax[0, 2], Ax[1, 0]])
+                    om = Minv @ axl
+                    dR = Rc @ ti.Matrix([[0.0, -om[2], om[1]],
+                                         [om[2], 0.0, -om[0]],
+                                         [-om[1], om[0], 0.0]])
+                    dP = 2.0 * self._mu * (dF - dR)
+                    if ti.static(self._la_eff != 0.0):
+                        # tr(dR^T F) is identically zero (skew against
+                        # symmetric), so only these two terms survive.
+                        dP += self._la_eff * (
+                            R_dF.trace() * Rc
+                            + trS_m3 * dR)
+                dH = -W_c * dP @ B_c.transpose()
+                # Summed in the same order the global accumulation ran
+                # it, with dt^2 factored out of the nine terms. Not
+                # bitwise identical to the old form, but the atomic
+                # order across elements was already nondeterministic, so
+                # last-bit agreement was never a property of this kernel.
+                s = 0.0
+                for i in ti.static(range(3)):
+                    for j in ti.static(range(3)):
+                        s += dH[j, i] * dv[i, j]
+                acc[u, d] = -(dt ** 2) * s
+        return acc
+
     @ti.kernel
     def _matmul(self, ret: ti.template(), vel: ti.template(),
                 dt: ti.f32, n_v: ti.i32, n_t: ti.i32):
         """
         Matrix-free product A*vel where A = M - dt^2*K.
         Fixed DOFs use identity rows so CG enforces v=0 there without a post-process.
+
+        Kept, with its ti.template() arguments, because the tests and tools
+        assemble A one column at a time through it, and because _cg still
+        needs one A*v0 before the loop. The iterations themselves go through
+        _cg_iter, which inlines the same product from the same ti.func.
         """
         for i in range(n_v):
             if self._fixed[i] == 1:
@@ -967,62 +1060,14 @@ class _FEMSimulator:
                 ret[i] = self._masses[i] * vel[i]
         for c in range(n_t):
             verts = self._tets[c]
-            W_c = self._W[c]
-            B_c = self._B[c]
+            dv = ti.Matrix.zero(ti.f32, 3, 3)
+            for i in ti.static(range(3)):
+                for j in ti.static(range(3)):
+                    dv[i, j] = vel[verts[i]][j] - vel[verts[3]][j]
+            acc = self._tet_jacobian(c, dv, dt)
             for u in ti.static(range(4)):
                 for d in ti.static(range(3)):
-                    dD = ti.Matrix.zero(ti.f32, 3, 3)
-                    if ti.static(u == 3):
-                        for j in ti.static(range(3)):
-                            dD[d, j] = -1
-                    else:
-                        dD[d, u] = 1
-                    dF = dD @ B_c
-                    # Jacobian of the stress with the rotation held fixed at
-                    # R = I, matching how this matrix has always been built
-                    # (from rest shape only, so it stays constant across the
-                    # solve). The volumetric part is then lambda * tr(dF) * I.
-                    # Both terms are positive semi-definite, so A = M - dt^2 K
-                    # stays symmetric positive definite and CG remains valid.
-                    dP = 2.0 * self._mu * dF
-                    if ti.static(self._la_eff != 0.0):
-                        dP += self._la_eff * dF.trace() * ti.Matrix.identity(ti.f32, 3)
-                    if ti.static(self._corotational_tangent):
-                        # dR/dF, the term the default tangent drops.
-                        #   (tr(S) I - S) w = axial(R^T dF - dF^T R)
-                        #   dR = R [w]x
-                        # Scale the axial vector correctly or the whole term
-                        # reads as a no-op: 2x too large leaves the tangent
-                        # error IDENTICAL to applying no correction, and 2x
-                        # too small leaves it exactly halved. Neither looks
-                        # like a wrong answer. Verified numerically in
-                        # tools/verify_corotational_tangent.py, not by eye.
-                        Rc = self._R_cache[c]
-                        R_dF = Rc.transpose() @ dF
-                        # Ax is ALREADY antisymmetric, so its axial vector
-                        # is read straight off: no factor of 2 to undo here.
-                        # (The numpy derivation halves, because it forms
-                        # A[2,1] - A[1,2], which doubles. Carrying that 0.5
-                        # across halved the correction and halved the error
-                        # instead of removing it.)
-                        Ax = R_dF - R_dF.transpose()
-                        axl = ti.Vector([Ax[2, 1], Ax[0, 2], Ax[1, 0]])
-                        om = self._Minv_cache[c] @ axl
-                        dR = Rc @ ti.Matrix([[0.0, -om[2], om[1]],
-                                             [om[2], 0.0, -om[0]],
-                                             [-om[1], om[0], 0.0]])
-                        dP = 2.0 * self._mu * (dF - dR)
-                        if ti.static(self._la_eff != 0.0):
-                            # tr(dR^T F) is identically zero (skew against
-                            # symmetric), so only these two terms survive.
-                            dP += self._la_eff * (
-                                R_dF.trace() * Rc
-                                + (self._trS_cache[c] - 3.0) * dR)
-                    dH = -W_c * dP @ B_c.transpose()
-                    for i in ti.static(range(3)):
-                        for j in ti.static(range(3)):
-                            tmp = vel[verts[i]][j] - vel[verts[3]][j]
-                            ret[verts[u]][d] += -(dt ** 2) * dH[j, i] * tmp
+                    ret[verts[u]][d] += acc[u, d]
         # Overwrite fixed DOF rows: tet loop may have added stiffness contributions to them
         for i in range(n_v):
             if self._fixed[i] == 1:
@@ -1043,44 +1088,84 @@ class _FEMSimulator:
         self._cg_scalars[3] = 0.0
 
     @ti.kernel
-    def _cg_dot_pAp(self, n_v: ti.i32):
-        """scalars[1] = p*(A*p) -- stays on GPU"""
-        d = 0.0
+    def _cg_iter(self, dt: ti.f32, n_v: ti.i32, n_t: ti.i32):
+        """One PCG iteration in ONE kernel call: A*p, p.Ap, the velocity and
+        residual update, and the new search direction.
+
+        This was four kernels until 2026-11-21, which cost four Python-side
+        dispatches per iteration. Measured on an RTX 4060 Laptop: a ti.kernel
+        call costs about 0.16 ms from Python whatever it does, a step makes
+        110 of them, and the GPU finishes each launch long before the next
+        arrives -- enqueue 200 calls without syncing and the drain is 0.000
+        ms. So the solver was bound by dispatch, not by GPU work, which is
+        also why its cost was flat from 9k to 170k tets.
+
+        Taichi runs successive top-level loops of one kernel in order, and
+        still emits each as its own CUDA launch, so this is the same
+        arithmetic in the same sequence for a quarter of the dispatch. A
+        standalone A/B of exactly this transformation measured 2.5x on the
+        solve and verified the two forms agree to 1e-6, which is f32
+        reduction order; see tools/bench_kernel_fusion.py.
+
+        The loops are, in order: A*p (three), p.Ap, the update, the new p.
+        """
+        # ---- A*p: the matrix-free product, ret = _mul_ans, vel = _p ------
         for i in range(n_v):
-            d += self._p[i].dot(self._mul_ans[i])
-        self._cg_scalars[1] = d
+            if self._fixed[i] == 1:
+                self._mul_ans[i] = self._p[i]
+            else:
+                self._mul_ans[i] = self._masses[i] * self._p[i]
+        for c in range(n_t):
+            verts = self._tets[c]
+            dv = ti.Matrix.zero(ti.f32, 3, 3)
+            for i in ti.static(range(3)):
+                for j in ti.static(range(3)):
+                    dv[i, j] = self._p[verts[i]][j] - self._p[verts[3]][j]
+            acc = self._tet_jacobian(c, dv, dt)
+            for u in ti.static(range(4)):
+                for d in ti.static(range(3)):
+                    self._mul_ans[verts[u]][d] += acc[u, d]
+        # Overwrite fixed DOF rows: tet loop may have added stiffness contributions to them
+        for i in range(n_v):
+            if self._fixed[i] == 1:
+                self._mul_ans[i] = self._p[i]
+
+        # ---- pAp = p . (A p), kept on the GPU ---------------------------
+        pAp = 0.0
+        for i in range(n_v):
+            pAp += self._p[i].dot(self._mul_ans[i])
+        self._cg_scalars[1] = pAp
         if ti.static(_TANGENT_TRACE):
             # p^T A p <= 0 means A is no longer positive definite, which the
             # alpha guard below does NOT handle: it clamps to 1e-30 and the
             # step length explodes rather than shrinking.
-            if d <= 0.0:
+            if pAp <= 0.0:
                 self._tan_diag[3] += 1.0
-            self._tan_diag[4] = ti.min(self._tan_diag[4], d)
+            self._tan_diag[4] = ti.min(self._tan_diag[4], pAp)
 
-    @ti.kernel
-    def _pcg_update_step(self, n_v: ti.i32):
-        """alpha = rz/pAp; v += alpha*p; r -= alpha*Ap; z = precond(r); scalars[2] = r*z_new
-
-        Truncated CG. The old line was
-
-            alpha = rz / ti.max(pAp, 1e-30)
-
-        which guards against pAp being a SMALL POSITIVE number and is actively
-        dangerous when pAp is negative: max(-2.65e4, 1e-30) is 1e-30, so alpha
-        becomes about 1e30 and one iteration sends every free vertex to NaN.
-        That was unreachable while the tangent was positive semi-definite by
-        construction, and reachable the moment it was not: measured at frame
-        416 of a drag, pAp = -2.65e4, mesh gone in that frame.
-
-        Non-positive curvature means the quadratic model has no minimum along
-        p, so there is no step length to compute. The standard answer (the
-        Steihaug truncation) is to stop and keep the best iterate so far,
-        which is what `halt` does: alpha is zero from here on, the remaining
-        iterations are no-ops, and the solve returns an under-converged but
-        finite velocity instead of an infinite one. Worst case the frame is
-        solved less accurately; the implicit step stays bounded.
-        """
-        pAp  = self._cg_scalars[1]
+        # ---- alpha; v += alpha*p; r -= alpha*Ap; z = precond(r) ----------
+        # Truncated CG. The old line was
+        #
+        #     alpha = rz / ti.max(pAp, 1e-30)
+        #
+        # which guards against pAp being a SMALL POSITIVE number and is
+        # actively dangerous when pAp is negative: max(-2.65e4, 1e-30) is
+        # 1e-30, so alpha becomes about 1e30 and one iteration sends every
+        # free vertex to NaN. That was unreachable while the tangent was
+        # positive semi-definite by construction, and reachable the moment it
+        # was not: measured at frame 416 of a drag, pAp = -2.65e4, mesh gone
+        # in that frame.
+        #
+        # Non-positive curvature means the quadratic model has no minimum
+        # along p, so there is no step length to compute. The standard answer
+        # (the Steihaug truncation) is to stop and keep the best iterate so
+        # far, which is what `halt` does: alpha is zero from here on, the
+        # remaining iterations are no-ops, and the solve returns an
+        # under-converged but finite velocity instead of an infinite one.
+        # Worst case the frame is solved less accurately; the implicit step
+        # stays bounded. Unchanged by the fusion: `halt` lives in a GPU
+        # scalar, so a truncated solve still runs its remaining iterations as
+        # no-ops exactly as before, with no host-side branch.
         halt = self._cg_scalars[3]      # read before the write, not after
         if pAp <= 0.0:
             halt = 1.0
@@ -1088,7 +1173,7 @@ class _FEMSimulator:
         alpha = 0.0
         if halt == 0.0:
             alpha = self._cg_scalars[0] / ti.max(pAp, 1e-30)
-        rz_new  = 0.0
+        rz_new = 0.0
         for i in range(n_v):
             self.velocities[i] += alpha * self._p[i]
             r_i = self._r[i] - alpha * self._mul_ans[i]
@@ -1098,9 +1183,7 @@ class _FEMSimulator:
             rz_new += r_i.dot(z_i)
         self._cg_scalars[2] = rz_new
 
-    @ti.kernel
-    def _pcg_update_p(self, n_v: ti.i32):
-        """beta = rz_new/rz; p = z + beta*p; advance scalars[0]"""
+        # ---- beta, then the new search direction ------------------------
         beta = self._cg_scalars[2] / ti.max(self._cg_scalars[0], 1e-30)
         for i in range(n_v):
             self._p[i] = self._z[i] + beta * self._p[i]
@@ -1115,10 +1198,10 @@ class _FEMSimulator:
         self._matmul(self._mul_ans, self.velocities, dt, nv, nt)
         self._pcg_init(nv)
         for _ in range(cg_iters):
-            self._matmul(self._mul_ans, self._p, dt, nv, nt)
-            self._cg_dot_pAp(nv)
-            self._pcg_update_step(nv)
-            self._pcg_update_p(nv)
+            # One Python-side dispatch per iteration instead of four. What
+            # this solver spends its time on is dispatch, not GPU work; see
+            # _cg_iter.
+            self._cg_iter(dt, nv, nt)
 
     # ------------------------------------------------------------------
     # Boundary conditions and position update

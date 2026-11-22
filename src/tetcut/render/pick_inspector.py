@@ -250,6 +250,17 @@ def pick_and_dump(comp, mesh_comp, camera_comp, camera_transform,
         print(f"[Pick]   tet #{ti}: verts={tv.tolist()} classes={tv_cls} "
               f"vol={vol:.6e} W={w:.3e} W_rest={wr:.3e} {state}{flag_str}{parent_str}")
 
+    # A drawn face whose every parent tet is inert has no elastic stiffness of
+    # its own: nothing resists shearing it, and its shape is only whatever its
+    # three vertices' OTHER live tets happen to leave it. Worth calling out,
+    # because the eye reads such a face as part of the surface while the solver
+    # does not know it exists.
+    _pw = [float(W_np[t]) for t in parent_tets]
+    if len(_pw) > 0 and max(_pw) <= 0.0:
+        print(f"[Pick]   >> ALL {len(_pw)} parent tet(s) INERT: this drawn face "
+              f"carries NO elastic stiffness; its shape follows its verts' "
+              f"other live tets only")
+
     # ---- Bake history (why is this face in/out of the carried set?) --------
     _dump_bake_history(method, face_verts, n_orig)
 
@@ -368,6 +379,450 @@ def _dump_picked_face_normals(comp, mesh_comp, face_row, face_verts):
               f"n=({n[0]:+.4f}, {n[1]:+.4f}, {n[2]:+.4f})  |n|={mag:.4f}")
 
 
+def _stiffness_block(sim, v, dt, n_v, n_t):
+    """
+    The TRUE 3x3 block of the operator CG actually solves, at one vertex.
+
+    WHY A BLOCK AND NOT A NUMBER. Every other support figure here is a scalar:
+    live tet count, live volume, mass, and `_diag_K`, which is
+    component-independent by construction. A scalar can say a vertex is SOFT.
+    It cannot say the vertex is soft about ONE AXIS and stiff about the other
+    two, which is a hinge, and a hinge is what lets a vertex twist freely under
+    a drag while its position looks held. Corotational FEM has an exact zero
+    mode for rigid rotation, so a vertex whose remaining support cannot resist
+    rotation about some axis is free in that direction at no elastic cost --
+    the mechanism already recorded for the single-active-tet case in
+    thesis-report/TODO.md (TODO-HINGE) and in the --hinge-fix comment in
+    examples/fem_cut.py. The detector used there is a COUNT of active tets, so
+    it sees a vertex with one tet and misses a vertex with two small, nearly
+    coplanar ones. This sees both, because it measures the operator instead of
+    counting its inputs.
+
+    HOW. A*e is one column of A. Setting the CG direction field to a unit
+    perturbation at v and zero everywhere else, then reading the response at v,
+    gives column d of A_vv; three of those give the block. This is the same
+    one-column-at-a-time use of _matmul the tests already rely on, and its
+    docstring says so.
+
+    SAFE TO CALL BETWEEN STEPS. It writes _p and _mul_ans, which are CG
+    scratch: _cg recomputes _mul_ans from the current velocities and _pcg_init
+    overwrites _p at the start of every step, so nothing persists. It reads the
+    tangent cache left by the last step, which is the point -- this is the
+    operator that step actually solved, not a fresh one.
+
+    COST. Three full matmuls over the whole mesh per vertex. Tens of
+    milliseconds on the bunny, which is nothing for a mouse click and would be
+    far too much per frame.
+    """
+    _shape = sim._p.shape
+    cap = int(_shape[0] if isinstance(_shape, (tuple, list)) else _shape)
+    probe = np.zeros((cap, 3), dtype=np.float32)
+    A = np.zeros((3, 3), dtype=np.float64)
+    for d in range(3):
+        probe[:] = 0.0
+        probe[v, d] = 1.0
+        sim._p.from_numpy(probe)
+        sim._matmul(sim._mul_ans, sim._p, float(dt), int(n_v), int(n_t))
+        A[:, d] = sim._mul_ans.to_numpy()[v].astype(np.float64)
+    return A
+
+
+def _report_hinge(sim, v, m, fx, dt, pos, nbrs):
+    """
+    Print the anisotropy of the vertex's stiffness, its softest axis, and how
+    that axis compares with its own inertia over one step.
+
+    READ IT AGAINST A CONTROL, NOT AGAINST A THRESHOLD. A well-supported
+    interior vertex in the same dump is the control: if it also comes back
+    strongly anisotropic then the measurement is wrong and nothing it says
+    about the suspect counts. The verdict line below is a hint, not evidence.
+    """
+    if fx == 1:
+        print(f"[Pick]     hinge: vert is FIXED -- _matmul uses an identity "
+              f"row for it, so there is no stiffness block to measure")
+        return
+    A3 = _stiffness_block(sim, v, dt, sim.n_verts, sim.n_tets)
+    nrm = float(np.linalg.norm(A3))
+    asym = (float(np.linalg.norm(A3 - A3.T)) / nrm) if nrm > 0.0 else 0.0
+    # A = M - dt^2 K, and the K in that expression is df/dx, which is NEGATIVE
+    # definite for a stable material. Report the positive stiffness -df/dx =
+    # (A - m I) / dt^2 instead, so "small" means "weakly held" and a negative
+    # eigenvalue is a real fault rather than the normal sign.
+    K3 = (0.5 * (A3 + A3.T) - m * np.eye(3)) / (dt * dt)
+    w, V = np.linalg.eigh(K3)          # ascending
+    soft, mid, stiff = (float(w[0]), float(w[1]), float(w[2]))
+    axis = V[:, 0]
+    ratio = (stiff / soft) if soft > 0.0 else float('inf')
+    # dt^2 k / m is the only scale-free way to ask "is this direction held?":
+    # below 1 the vertex is inertia-dominated over a step and the material has
+    # effectively no say in where it goes along that axis.
+    r_soft = (dt * dt * soft / m) if m > 0.0 else float('inf')
+    r_stiff = (dt * dt * stiff / m) if m > 0.0 else float('inf')
+    print(f"[Pick]     hinge: K eigenvalues = {soft:.4e} {mid:.4e} {stiff:.4e}"
+          f"  anisotropy={ratio:.3g}  (asym={asym:.1e})")
+    print(f"[Pick]     hinge: softest axis=({axis[0]:+.4f}, {axis[1]:+.4f}, "
+          f"{axis[2]:+.4f})  dt^2*k/m along it={r_soft:.3g} "
+          f"(stiffest {r_stiff:.3g})")
+    if soft <= 0.0:
+        print(f"[Pick]     >> NEGATIVE stiffness eigenvalue: this vertex "
+              f"contributes an indefinite block to A, which CG is not valid "
+              f"for; check against --tangent-trace")
+    elif ratio > 100.0 and r_soft < 1.0:
+        print(f"[Pick]     >> HINGE: {ratio:.0f}x stiffer across than along "
+              f"the soft axis, and inertia-dominated along it. Expect free "
+              f"rotation about that axis under load. Compare with a "
+              f"well-supported vert in this same dump before believing it")
+    elif r_stiff < 1.0:
+        print(f"[Pick]     >> BALLISTIC: dt^2*k/m is under 1 in EVERY "
+              f"direction, so over one step inertia beats the material "
+              f"everywhere, not just about one axis. This vertex keeps "
+              f"whatever velocity it is given")
+    elif r_soft < 1.0:
+        print(f"[Pick]     >> inertia-dominated along its softest axis "
+              f"(dt^2*k/m = {r_soft:.3g}): the material cannot pull it back "
+              f"within a step in that direction")
+    # Geometric cross-check, for context only: where can support come from at
+    # all? If the directions to the live neighbours span a line or a thin fan,
+    # the smallest singular value marks the direction nothing pulls from.
+    if nbrs is not None and len(nbrs) >= 2:
+        D = pos[nbrs].astype(np.float64) - pos[v].astype(np.float64)
+        n = np.linalg.norm(D, axis=1)
+        D = D[n > 0.0] / n[n > 0.0][:, None]
+        if len(D) >= 2:
+            sv = np.linalg.svd(D, compute_uv=False)
+            sv = np.pad(sv, (0, max(0, 3 - len(sv))))
+            print(f"[Pick]     hinge: live-neighbour directions ({len(D)}) "
+                  f"singular values = {sv[0]:.3f} {sv[1]:.3f} {sv[2]:.3f} "
+                  f"(context only; a near-zero third means support comes from "
+                  f"one plane)")
+
+
+def _report_opening(comp, v, cut_normal, vv):
+    """
+    Is this vertex on the receiving end of the opening impulse?
+
+    THE QUESTION THIS ANSWERS. The opening is a VELOCITY added to the two
+    halves of a broken seam pair, not a force. A stiffness-dominated vertex
+    turns that into deformation of its neighbourhood inside one step. A vertex
+    with dt^2 k / m below 1 keeps it instead, so successive ramp frames stack.
+    The velocity field alone cannot tell those apart, because a vertex that was
+    pushed and a vertex that was dragged both just look fast. The delivered
+    total can.
+
+    Prints nothing but facts: seam membership and role, side label, what the
+    ramp still owes it, and the signed normal velocity actually delivered so
+    far against the normal velocity it currently carries.
+    """
+    method = comp.method
+    pairs = getattr(method, '_seam_pairs', None) or []
+    roles = []
+    for p in pairs:
+        try:
+            if int(p.get('v_above', -1)) == v:
+                roles.append(('above', p))
+            elif int(p.get('v_below', -1)) == v:
+                roles.append(('below', p))
+        except Exception:
+            continue
+
+    if not roles:
+        print(f"[Pick]     opening: NOT in any of the {len(pairs)} seam pairs "
+              f"-- this vertex is never given opening velocity, so whatever "
+              f"moves it comes from its own elements")
+    else:
+        for role, p in roles[:3]:
+            print(f"[Pick]     opening: seam pair role={role.upper()} "
+                  f"broken={bool(p.get('broken'))} "
+                  f"travel_dist={float(p.get('travel_dist', float('nan'))):.4f} "
+                  f"partner={int(p.get('v_below' if role == 'above' else 'v_above', -1))}")
+        if len(roles) > 3:
+            print(f"[Pick]     opening: ... and {len(roles) - 3} more pairs")
+
+    # Side label, which is what the physics actually groups the halves by --
+    # not the geometric sign of dist_to_plane, which is float noise near the
+    # plane (see the master-picking comment in _build_sliver_and_orphan_data).
+    _sl = getattr(method, '_full_side_label', None)
+    if _sl is not None and v < len(_sl):
+        print(f"[Pick]     opening: side_label={int(_sl[v])}")
+
+    # What the ramp still owes it.
+    q = getattr(method, '_opening_ramp_queue', None) or []
+    e2p = {}
+    for p in pairs:
+        e = p.get('edge')
+        if e is not None:
+            e2p[e] = (int(p.get('v_above', -1)), int(p.get('v_below', -1)))
+    pend = []
+    for entry in q:
+        hit = False
+        if 'edges' in entry:
+            for e in entry['edges']:
+                pr = e2p.get(e)
+                if pr is not None and v in pr:
+                    hit = True
+                    break
+        else:
+            hit = (v in np.asarray(entry.get('above', [])).tolist()
+                   or v in np.asarray(entry.get('below', [])).tolist())
+        if hit:
+            pend.append((float(entry['step_speed']), int(entry['left'])))
+    if pend:
+        tot = sum(s * n for s, n in pend)
+        print(f"[Pick]     opening: {len(pend)} ramp entr(y/ies) still "
+              f"targeting it, {tot:+.4f} of normal velocity still to come")
+
+    # Delivered so far, against what it is currently carrying.
+    s = getattr(method, '_opening_imp_sum', None)
+    c = getattr(method, '_opening_imp_cnt', None)
+    if s is None:
+        print(f"[Pick]     opening: no opening impulse has been delivered to "
+              f"ANY vertex yet this session")
+    elif v < len(s):
+        vn = float(np.dot(vv, cut_normal)) if cut_normal is not None else float('nan')
+        print(f"[Pick]     opening: delivered so far {float(s[v]):+.4f} along "
+              f"the normal over {int(c[v])} frame(s); vertex currently carries "
+              f"{vn:+.4f} along it")
+        if int(c[v]) == 0:
+            print(f"[Pick]     >> never received an opening impulse")
+        elif abs(vn) > 0.5 * abs(float(s[v])) and abs(float(s[v])) > 1e-6:
+            print(f"[Pick]     >> KEEPING THE PUSH: still carrying "
+                  f"{100.0 * abs(vn / float(s[v])):.0f}% of everything the "
+                  f"opening ever gave it, which is what a vertex with "
+                  f"dt^2*k/m under 1 does -- a held vertex sheds it into its "
+                  f"neighbours within a step")
+
+
+def _report_patch_modes(comp, v, sup, pos, mass, fixed, dt, n_orig, n_split):
+    """
+    The softest way the vertex's local cluster can move, and whether that way
+    is a rotation.
+
+    WHY NOT THE SINGLE-VERTEX BLOCK. _report_hinge measures A_vv, which asks
+    how hard it is to push ONE vertex while everything else is held. That
+    cannot see a small group of elements swinging as a unit, which is exactly
+    what "it moves in a circle" describes and exactly what a drag excites --
+    the drag moves the whole neighbourhood, so a pick during one shows a
+    translating patch rather than the mode.
+
+    WHY IT NEEDS NO CATCHING. A free mode is a property of the stiffness, not
+    of the motion, so it is there at rest. That matters here because the
+    motion decays too fast to pick mid-flight.
+
+    HOW. Take the vertex plus everything sharing a live tet with it. Probe
+    _matmul with a unit perturbation at each of those 3N degrees of freedom to
+    assemble the exact sub-block of A for the group, with the rest of the mesh
+    held. Back out the stiffness, eigendecompose, and take the lowest
+    eigenvector. Then least-squares fit an infinitesimal rigid motion
+    u_i = t + w x (x_i - c) to it: if most of the mode is explained by that
+    fit with a dominant w, the cluster is hinging and w is the axis.
+
+    Fixed vertices are left out of the group: _matmul gives them identity
+    rows, which would enter the block as an arbitrary unit stiffness and
+    swamp the spectrum.
+    """
+    if sup is None:
+        return
+    (_tets_all, _live, _n_live_at, _n_inert_at, _vol_at, _floor, _dK) = sup
+    rows = np.where((_tets_all == v).any(axis=1))[0]
+    lrows = rows[_live[rows]]
+    if len(lrows) == 0:
+        return
+    grp = np.unique(_tets_all[lrows].ravel())
+    grp = grp[(grp >= 0) & (grp < len(pos))]
+    if fixed is not None:
+        grp = grp[np.asarray(fixed)[grp] == 0]
+    if v not in grp or len(grp) < 2:
+        print(f"[Pick]     patch modes: group too small after dropping fixed "
+              f"verts ({len(grp)})")
+        return
+    if len(grp) > 24:                      # 72 matmuls is already a long click
+        print(f"[Pick]     patch modes: group of {len(grp)} is too large to "
+              f"probe interactively; skipped")
+        return
+
+    sim = comp.simulator
+    N = len(grp)
+    _shape = sim._p.shape
+    cap = int(_shape[0] if isinstance(_shape, (tuple, list)) else _shape)
+    probe = np.zeros((cap, 3), dtype=np.float32)
+    A = np.zeros((3 * N, 3 * N), dtype=np.float64)
+    for j in range(N):
+        for d in range(3):
+            probe[:] = 0.0
+            probe[int(grp[j]), d] = 1.0
+            sim._p.from_numpy(probe)
+            sim._matmul(sim._mul_ans, sim._p, float(dt),
+                        int(sim.n_verts), int(sim.n_tets))
+            resp = sim._mul_ans.to_numpy()
+            A[:, 3 * j + d] = resp[grp].reshape(-1).astype(np.float64)
+
+    A = 0.5 * (A + A.T)
+    Mdiag = np.repeat(np.asarray(mass, dtype=np.float64)[grp], 3)
+    K = (A - np.diag(Mdiag)) / (dt * dt)
+    w_eig, V = np.linalg.eigh(K)
+
+    print(f"[Pick]     patch modes: group of {N} verts "
+          f"({', '.join(str(int(g)) for g in grp)})")
+    print(f"[Pick]       3 softest stiffnesses = {w_eig[0]:.4e} "
+          f"{w_eig[1]:.4e} {w_eig[2]:.4e}   stiffest = {w_eig[-1]:.4e}")
+    if w_eig[0] > 0.0:
+        print(f"[Pick]       softest/stiffest = {w_eig[0] / w_eig[-1]:.3e}"
+              f"   gap to 2nd = {w_eig[1] / w_eig[0]:.3g}x")
+    else:
+        print(f"[Pick]       softest eigenvalue is NON-POSITIVE "
+              f"({w_eig[0]:.4e}): this group contributes an indefinite block")
+
+    u = V[:, 0].reshape(N, 3)
+    X = np.asarray(pos, dtype=np.float64)[grp]
+    c = X.mean(axis=0)
+    R = X - c
+    # u_i = t + w x r_i = t - [r_i]x w, solved for [t; w] in one lstsq.
+    Mfit = np.zeros((3 * N, 6), dtype=np.float64)
+    for i in range(N):
+        Mfit[3 * i:3 * i + 3, 0:3] = np.eye(3)
+        rx, ry, rz = R[i]
+        Mfit[3 * i:3 * i + 3, 3:6] = -np.array([[0.0, -rz, ry],
+                                                [rz, 0.0, -rx],
+                                                [-ry, rx, 0.0]])
+    sol, *_ = np.linalg.lstsq(Mfit, u.reshape(-1), rcond=None)
+    pred = Mfit @ sol
+    tot = float(np.dot(u.reshape(-1), u.reshape(-1)))
+    expl = (float(np.dot(pred, pred)) / tot) if tot > 0 else 0.0
+    tvec, wvec = sol[:3], sol[3:]
+    tn, wn = float(np.linalg.norm(tvec)), float(np.linalg.norm(wvec))
+    amp = np.linalg.norm(u, axis=1)
+    worst = int(np.argmax(amp))
+    print(f"[Pick]       softest mode amplitudes: "
+          f"{'  '.join(f'{int(grp[i])}:{amp[i]:.3f}' for i in range(N))}")
+    print(f"[Pick]       rigid fit of that mode explains {100.0 * expl:.0f}% "
+          f"(translation |t|={tn:.3f}, rotation |w|={wn:.3f})")
+    if wn > 1e-9:
+        ax = wvec / wn
+        print(f"[Pick]       rotation axis=({ax[0]:+.4f}, {ax[1]:+.4f}, "
+              f"{ax[2]:+.4f})")
+    if expl > 0.7 and wn > 2.0 * tn:
+        print(f"[Pick]     >> HINGE AT THE CLUSTER: the softest mode of this "
+              f"group is {100.0 * expl:.0f}% a rigid rotation about the axis "
+              f"above, led by vert {int(grp[worst])}. That is a swing of the "
+              f"whole patch, which A_vv alone cannot see")
+    elif expl > 0.7:
+        print(f"[Pick]     >> the softest mode is {100.0 * expl:.0f}% rigid "
+              f"but mostly TRANSLATION, so the patch drifts as a block "
+              f"rather than hinging")
+    else:
+        print(f"[Pick]     >> the softest mode is not rigid "
+              f"({100.0 * expl:.0f}%): the patch deforms rather than swings, "
+              f"so 'hinge' is the wrong description")
+
+
+def _report_live_tets(comp, v, sup, n_orig, n_split, pos, cut_normal,
+                      cut_origin, orphan_map=None, fixed=None):
+    """
+    List the vertex's surviving live elements, with which side of the cut each
+    of their vertices is on.
+
+    WHAT IT IS LOOKING FOR. After a cut the two halves should share no element.
+    If a live tet has vertices on BOTH sides, the halves are still welded at
+    this point, and the opening -- which drives the halves apart at
+    opening_speed -- is stretching that one element every frame and pulling its
+    vertices back across the cut. That is the only thing that explains a vertex
+    pushed +5.0 outward sitting 0.085 BEHIND its own half and still moving
+    inward.
+
+    Side is reported two ways on purpose. `side_label` is what the physics
+    groups the halves by, stamped at cut time and stable near the plane.
+    `dist_to_plane` is the raw geometry and is float noise within a hair of the
+    plane. They should agree away from the plane; where they do not, say so
+    rather than pick one.
+    """
+    if sup is None:
+        return
+    (_tets_all, _live, _n_live_at, _n_inert_at, _vol_at, _floor, _dK) = sup
+    rows = np.where((_tets_all == v).any(axis=1))[0]
+    lrows = rows[_live[rows]]
+    if len(lrows) == 0:
+        print(f"[Pick]     live tets: NONE -- this vertex has no elastic "
+              f"support at all and is moved only by whatever drives it "
+              f"kinematically")
+        return
+    sl = getattr(comp.method, '_full_side_label', None)
+    try:
+        W = comp.simulator._W.to_numpy()
+    except Exception:
+        W = None
+    n_phys = int(pos.shape[0])      # active verts; past this is render-only
+    gate_held = getattr(comp.method, '_gate_held', None)
+    print(f"[Pick]     live tets ({len(lrows)}):")
+    crossed = 0
+    driven = {}
+    n_orig_verts = 0
+    for c in lrows[:8]:
+        vs = _tets_all[c]
+        parts = []
+        sides = []
+        for u in vs:
+            u = int(u)
+            cls = _classify_vert(u, n_orig, n_split, n_phys)
+            s = int(sl[u]) if (sl is not None and u < len(sl)) else 0
+            d = float('nan')
+            if cut_normal is not None and u < len(pos):
+                d = float(np.dot(pos[u] - cut_origin, cut_normal))
+            # Is this corner driven kinematically rather than by the solve?
+            # Any of these overrides the element's own elastic response, and
+            # a kinematic constraint always wins (fork commit 6f0f368).
+            tag = ''
+            if orphan_map is not None and u in orphan_map:
+                tag += f" ORPH(m={orphan_map[u][0]})"
+                driven[u] = 'orphan'
+            if gate_held is not None and u < len(gate_held) and gate_held[u]:
+                tag += " GATED"
+                driven.setdefault(u, 'gated')
+            if fixed is not None and u < len(fixed) and int(fixed[u]) == 1:
+                tag += " FIXED"
+                driven.setdefault(u, 'fixed')
+            sides.append(s)
+            if cls == 'ORIG':
+                n_orig_verts += 1
+            parts.append(f"{u}[{cls[:4]} side={s:+d} d={d:+.4f}{tag}]")
+        uniq = set(s for s in sides if s != 0)
+        flag = ''
+        if len(uniq) > 1:
+            crossed += 1
+            flag = '   <-- SPANS BOTH SIDES'
+        wv = float(W[c]) if W is not None and c < len(W) else float('nan')
+        print(f"[Pick]       tet #{int(c)} W={wv:.3e}{flag}")
+        print(f"[Pick]         {'  '.join(parts)}")
+    if len(lrows) > 8:
+        print(f"[Pick]       ... and {len(lrows) - 8} more")
+    if crossed > 0:
+        print(f"[Pick]     >> WELDED: {crossed} of this vertex's {len(lrows)} "
+              f"live tets span both sides of the cut. The opening is pulling "
+              f"those apart at full separation speed every frame, which is a "
+              f"force dragging this vertex back across the plane")
+    else:
+        print(f"[Pick]     >> no live tet spans the cut: the halves are "
+              f"properly separated here")
+    # The documented steady-pull mechanism: a kinematically driven corner of a
+    # LIVE element leaves that element's elastic force unbalanced, and the
+    # reaction is pumped into its free neighbours every frame. Measured in
+    # fork commit 6f0f368 at |F| = 288 on a mass of 2.6e-3, dragging whole
+    # islands. If this vertex is free and shares a live tet with such a
+    # corner, it is one of those neighbours.
+    others = {u: w for u, w in driven.items() if u != v}
+    if others:
+        _lst = ', '.join(f"{u}({w})" for u, w in sorted(others.items()))
+        print(f"[Pick]     >> KINEMATIC NEIGHBOUR: this vertex shares a LIVE "
+              f"tet with {_lst}. That corner is written every frame, so the "
+              f"tet's force is unbalanced and the reaction lands here -- a "
+              f"steady one-way pull, which is what commit 6f0f368 measured")
+    else:
+        print(f"[Pick]     >> no kinematically driven corner in any live tet: "
+              f"the steady pull is not coming from a slaved neighbour")
+    print(f"[Pick]     >> {n_orig_verts} of {4 * min(len(lrows), 8)} corners "
+          f"across these tets are ORIG: the fewer, the further this vertex is "
+          f"from any real mesh")
+
+
 def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
     sim = comp.simulator
     pos = comp.method.get_positions()
@@ -409,6 +864,38 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
                    else np.zeros(3, dtype=np.float32))
             orphan_map[oid] = (int(_omas[i]), off)
 
+    # ---- Support diagnostic: how strongly is each vertex actually held? ----
+    # A cut-made vertex can keep one tiny live element and so clear the orphan
+    # floor (median live tet volume * 1e-4, recomputed here to match
+    # _build_sliver_and_orphan_data) by orders of magnitude while carrying a
+    # small fraction of its neighbours' mass. Equal nodal force then
+    # accelerates it that many times harder and the face it sits on shears out
+    # of the surface. These numbers tell that apart from a force spike, which
+    # would show up as a large force rather than as a small mass.
+    sup = None
+    try:
+        _nt = sim.n_tets
+        _nv = sim.n_verts
+        _tets_all = sim._tets.to_numpy()[:_nt]
+        _W_all = sim._W.to_numpy()[:_nt]
+        _ok = (_tets_all >= 0).all(axis=1) & (_tets_all < _nv).all(axis=1)
+        _live = (_W_all > 0.0) & _ok
+        _n_live_at = np.zeros(_nv, dtype=np.int64)
+        _n_inert_at = np.zeros(_nv, dtype=np.int64)
+        np.add.at(_n_live_at, _tets_all[_live].ravel(), 1)
+        np.add.at(_n_inert_at, _tets_all[_ok & ~_live].ravel(), 1)
+        _vol_at = np.zeros(_nv, dtype=np.float64)
+        np.add.at(_vol_at, _tets_all[_live].ravel(),
+                  np.repeat(_W_all[_live].astype(np.float64), 4) / 4.0)
+        _floor = (float(np.median(_W_all[_live])) * 1e-4) if _live.any() else 0.0
+        try:
+            _dK = sim._diag_K.to_numpy()[:_nv]
+        except Exception:
+            _dK = None
+        sup = (_tets_all, _live, _n_live_at, _n_inert_at, _vol_at, _floor, _dK)
+    except Exception as _e:
+        print(f"[Pick] support diagnostic skipped ({_e})")
+
     print(f"[Pick] Per-vertex state:")
     for v in sorted(vert_indices):
         if v >= sim.n_verts:
@@ -426,6 +913,85 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
               f"pos=({p[0]:+.4f}, {p[1]:+.4f}, {p[2]:+.4f}) "
               f"vel=({vv[0]:+.4f}, {vv[1]:+.4f}, {vv[2]:+.4f}) "
               f"mass={m:.4e} fixed={fx}{orphan_str}")
+
+        if sup is not None:
+            (_tets_all, _live, _n_live_at, _n_inert_at,
+             _vol_at, _floor, _dK) = sup
+            _rows = np.where((_tets_all == v).any(axis=1))[0]
+            _lrows = _rows[_live[_rows]]
+            _nb = (np.setdiff1d(_tets_all[_lrows].ravel(), [v])
+                   if len(_lrows) else np.array([], dtype=np.int64))
+            _nb = _nb[(_nb >= 0) & (_nb < sim.n_verts)]
+            _m_nb = (float(np.median(mass[_nb]))
+                     if (mass is not None and len(_nb)) else float('nan'))
+            _ratio = (_m_nb / m) if m > 0.0 else float('inf')
+            _over = (_vol_at[v] / _floor) if _floor > 0.0 else float('inf')
+            _k = float(_dK[v]) if _dK is not None else float('nan')
+            print(f"[Pick]     support: live_tets={int(_n_live_at[v])} "
+                  f"inert_tets={int(_n_inert_at[v])} "
+                  f"live_vol={_vol_at[v]:.3e} (orphan_floor={_floor:.3e}, "
+                  f"{_over:.0f}x above it) diag_K={_k:.3e}")
+            print(f"[Pick]     support: neighbour median mass={_m_nb:.4e} -> "
+                  f"equal force accelerates this vert {_ratio:.1f}x harder "
+                  f"than its neighbours")
+            # Directional support. Every line above this one is a scalar and
+            # so cannot distinguish "weakly held" from "free about one axis".
+            try:
+                _report_hinge(sim, int(v), m, fx,
+                              float(getattr(comp, 'time_step', 0.01)),
+                              pos, _nb)
+            except Exception as _e:
+                print(f"[Pick]     hinge: measurement skipped ({_e})")
+
+            # Drift, measured rather than inferred: how fast is this vertex
+            # leaving the neighbourhood it is supposed to move with, and is
+            # that excess aligned with the cut normal (which would point at
+            # the opening impulse as its source) or across it?
+            if len(_nb) > 0:
+                _vn = vel[_nb].mean(axis=0)
+                _dv = vv - _vn
+                _s = float(np.linalg.norm(_dv))
+                _sn = float(np.linalg.norm(_vn))
+                _rel = (_s / _sn) if _sn > 1e-12 else float('inf')
+                _al = ''
+                if cut_normal is not None:
+                    _nd = float(np.dot(_dv, cut_normal))
+                    _tan = float(np.linalg.norm(_dv - _nd * cut_normal))
+                    _al = (f"  along cut normal={_nd:+.4f} "
+                           f"in-plane={_tan:.4f}")
+                print(f"[Pick]     drift: v - mean(live nbr v) = "
+                      f"({_dv[0]:+.4f}, {_dv[1]:+.4f}, {_dv[2]:+.4f}) "
+                      f"|{_s:.4f}| = {_rel:.1f}x the neighbourhood speed"
+                      f"{_al}")
+
+            # Where a normal-aligned push would have to come from.
+            try:
+                _report_opening(comp, int(v), cut_normal, vv)
+            except Exception as _e:
+                print(f"[Pick]     opening: report skipped ({_e})")
+
+            # And what is still physically attached to it, by side.
+            try:
+                _report_live_tets(comp, int(v), sup, n_orig, n_split, pos,
+                                  cut_normal, cut_origin,
+                                  orphan_map=orphan_map, fixed=fixed)
+            except Exception as _e:
+                print(f"[Pick]     live tets: report skipped ({_e})")
+
+            # Collective modes, but only for the weakly held verts that are
+            # actually suspects: a well-supported vert pulls in a 20-vertex
+            # group and 60 matmuls, which turns a click into a stall.
+            if int(_n_live_at[v]) <= 6:
+                try:
+                    _report_patch_modes(
+                        comp, int(v), sup, pos, mass, fixed,
+                        float(getattr(comp, 'time_step', 0.01)),
+                        n_orig, n_split)
+                except Exception as _e:
+                    print(f"[Pick]     patch modes: skipped ({_e})")
+            else:
+                print(f"[Pick]     patch modes: skipped "
+                      f"({int(_n_live_at[v])} live tets, well supported)")
 
         # Half-consistency diagnostic for orphans
         if is_orphan and cut_normal is not None and n_orig is not None and n_split is not None:
@@ -738,6 +1304,20 @@ def drag_begin(comp, mesh_comp, camera_comp, camera_transform,
     # stiff material can refuse to follow. Pinning them makes the actuator
     # infinitely strong, which tells you nothing about the material -- the
     # same reason the kinematic constraint of Section 7.4 was withdrawn.
+    # Suspend the cut-vertex gate for the controlled verts, for exactly the
+    # reason the orphan suspend below exists: the gate's per-step edge
+    # interpolation would overwrite the drag every frame and a gated vertex
+    # would look immovable (in 'force' mode it would silently ignore the pull).
+    # Done BEFORE saved_fixed is read, so a gated vert is saved as the free
+    # vertex it has been turned into, not as pinned.
+    saved_gate = None
+    _gsus = getattr(comp.method, 'gate_suspend', None)
+    if callable(_gsus):
+        _sg = _gsus(ctrl_verts)
+        if len(_sg) > 0:
+            saved_gate = _sg
+            print(f"[Drag] gate suspended for {len(_sg)} gated cut verts")
+
     fixed = sim._fixed.to_numpy()
     saved_fixed = fixed[ctrl_verts].copy()
     if mode != 'force':
@@ -780,6 +1360,7 @@ def drag_begin(comp, mesh_comp, camera_comp, camera_transform,
         'grab_world':    hit_world.astype(np.float32),
         'saved_fixed':   saved_fixed,
         'saved_orphans': saved_orphans,
+        'saved_gate':    saved_gate,
         # 'force' mode only: the pull is an acceleration, not a force, so it
         # is independent of vertex mass. That matters on this mesh, where
         # cut-adjacent verts can carry a mass near zero and a fixed force
@@ -1120,5 +1701,14 @@ def drag_end(comp):
         (comp.method._orphan_ids,
          comp.method._orphan_masters,
          comp.method._orphan_offsets) = st['saved_orphans']
+    # Resume the gate AFTER the saved_fixed restore above, never before. A vert
+    # whose last parent was born during the drag was saved as fixed=1 and has
+    # just been re-pinned by that restore; gate_resume is what notices it is no
+    # longer gated and frees it. Verts still gated snap back to their edge
+    # interpolation, which is the same thing the orphan restore does.
+    if st.get('saved_gate') is not None:
+        _gres = getattr(comp.method, 'gate_resume', None)
+        if callable(_gres):
+            _gres(st['saved_gate'])
     comp._drag_state = None
     print(f"[Drag] released ({st['mode']}): {len(st['verts'])} verts dropped.")

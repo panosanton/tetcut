@@ -89,7 +89,7 @@ class _FEMSimulator:
                  gravity:         np.ndarray,
                  damping:         float = 0.0,
                  volumetric:      bool  = True,
-                 corotational_tangent: bool = True,
+                 corotational_tangent: bool = False,
                  tangent_psd:     bool  = True,
                  adaptive_substeps: int = 0,
                  osc_threshold:   int   = 8,
@@ -110,6 +110,7 @@ class _FEMSimulator:
         self._n_verts        = int(N)
         self._n_tets         = int(M)
 
+        self._nu      = float(poisson_ratio)
         self._mu      = float(young_modulus / (2.0 * (1.0 + poisson_ratio)))
         self._la      = float(young_modulus * poisson_ratio /
                               ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio)))
@@ -144,7 +145,8 @@ class _FEMSimulator:
         # measurement reports what the mesh does with it.
         self._volumetric = bool(volumetric)
         self._la_eff     = self._la if self._volumetric else 0.0
-        # Rotation derivative in the Jacobian, off by default.
+        # Rotation derivative (dR/dF) in the Jacobian. Off by default; see the
+        # trade recorded below the formulas.
         #
         # The default tangent is dP = 2 mu dF (+ lambda tr(dF) I), which holds
         # the rotation at the identity and is built from rest shape only, so
@@ -168,12 +170,33 @@ class _FEMSimulator:
         # it affordable: +4.0 per cent per step on 48,384 tets, 24.481 ms to
         # 25.472 ms (tools/bench_tangent_ballast.py).
         #
-        # ON BY DEFAULT since the oscillation work. It takes the reversing
-        # fraction under a hard sustained pull from 90.1 per cent to 3.0 per
-        # cent at nu = 0.45 and from 9.6 to 0.8 at nu = 0.4, with the worst
-        # det(F) from -20.9 to -3.0 (tools/probe_poisson_threshold.py). Pass
-        # corotational_tangent=False for the tangent every result before that
-        # was measured with.
+        # OFF BY DEFAULT, which is a deliberate trade, not an oversight.
+        #
+        # What it buys: the reversing fraction under a hard sustained pull
+        # drops from 90.1 per cent to 3.0 at nu = 0.45 and from 9.6 to 0.8 at
+        # nu = 0.4, with the worst det(F) from -20.9 to -3.0
+        # (tools/probe_poisson_threshold.py). That matters only where the
+        # volumetric term dominates: lambda/mu = 2 nu / (1 - 2 nu) is 49 at
+        # nu = 0.49 but 1.5 at the default nu = 0.3, so at the default this
+        # buys little.
+        #
+        # What it costs, and why it is off: the exact tangent is CORRECT about
+        # rigid rotation, which has zero energy in a corotational model, so it
+        # offers no resistance to a rotational zero mode. The default tangent
+        # is rest-shape linear elasticity, which wrongly penalises rotation
+        # and therefore attenuates any rotational motion by m / (m + dt^2 |K|)
+        # every step. Sliver culling leaves small groups of elements attached
+        # to the mesh by one vertex or one edge, and those have exact
+        # rotational zero modes (see _reconnect_islands in
+        # methods/simulation_method.py, and tools/probe_islands.py, which
+        # found 17 of them on the bunny). With the exact tangent they swing
+        # visibly; with this one they are damped into invisibility. The
+        # artifact is real either way -- this tangent hides it rather than
+        # fixing it -- but the hiding is what the cut currently depends on.
+        #
+        # So: above nu ~ 0.35 with volumetric=True, turn it back on, and
+        # expect the collar artifact to return. _warn_tangent_vs_poisson()
+        # says so at startup rather than leaving it silent.
         #
         # CAUTION: the default tangent is deliberately positive semi-definite,
         # which is what guarantees A = M - dt^2 K is SPD and CG is valid. The
@@ -188,6 +211,7 @@ class _FEMSimulator:
         # measured against each other, which is what
         # tests/test_tangent_psd_projection.py does.
         self._tangent_psd = bool(tangent_psd)
+        self._warn_tangent_vs_poisson()
 
         self._gravity = gravity.astype(np.float32)
         self._damping = float(damping)
@@ -632,6 +656,69 @@ class _FEMSimulator:
         for i in range(indices.shape[0]):
             self._fixed[indices[i]] = 1
 
+    @ti.kernel
+    def _set_fixed_kernel(self,
+                           indices: ti.types.ndarray(dtype=ti.i32, ndim=1),
+                           value:   ti.i32):
+        """Set fixed=value for given verts. The unpin counterpart of
+        _pin_verts_kernel, which cannot be expressed through
+        write_vert_state without also overwriting position and velocity."""
+        for i in range(indices.shape[0]):
+            self._fixed[indices[i]] = value
+
+    @ti.kernel
+    def _apply_edge_interp_kernel(self,
+                                   verts: ti.types.ndarray(dtype=ti.i32, ndim=1),
+                                   vi:    ti.types.ndarray(dtype=ti.i32, ndim=1),
+                                   vj:    ti.types.ndarray(dtype=ti.i32, ndim=1),
+                                   t:     ti.types.ndarray(dtype=ti.f32, ndim=1)):
+        """
+        Kinematic slaving to an EDGE rather than to a single master:
+            verts[k] = lerp(vi[k], vj[k], t[k])
+        for both position and velocity.
+
+        Used by the cut-vertex gate. A vertex inserted at an edge crossing is
+        held on the live interpolation of that edge's two pristine endpoints
+        until every sub-tet that will own it has been born. Because the
+        subdivision is affine, a sub-tet born around a vertex sitting exactly
+        here has F identical to its parent's, so it inherits the parent's
+        strain and fires no impulse -- which is the entire point.
+
+        Two masters, not one, is the difference from
+        _apply_orphan_kinematics_kernel: an orphan is frozen at an offset from
+        a single ORIG and so cannot follow a deforming edge, while a gated
+        vertex must track both endpoints or the interpolation it is held at
+        stops being the one the unborn sub-tets assume.
+        """
+        for k in range(verts.shape[0]):
+            v = verts[k]
+            a = vi[k]
+            b = vj[k]
+            w = t[k]
+            self.positions[v]  = self.positions[a] * (1.0 - w) + self.positions[b] * w
+            self.velocities[v] = self.velocities[a] * (1.0 - w) + self.velocities[b] * w
+
+    def apply_edge_interp(self,
+                           verts: np.ndarray,
+                           vi:    np.ndarray,
+                           vj:    np.ndarray,
+                           t:     np.ndarray) -> None:
+        """Wrap the edge-interpolation kernel. Skips the dispatch when empty."""
+        if len(verts) == 0:
+            return
+        self._apply_edge_interp_kernel(
+            verts.astype(np.int32),
+            vi.astype(np.int32),
+            vj.astype(np.int32),
+            t.astype(np.float32),
+        )
+
+    def set_fixed(self, indices: np.ndarray, value: int) -> None:
+        """Set the fixed flag on a batch of verts without touching their state."""
+        if len(indices) == 0:
+            return
+        self._set_fixed_kernel(indices.astype(np.int32), int(value))
+
     # ------------------------------------------------------------------
     # Initialisation
     # ------------------------------------------------------------------
@@ -703,7 +790,26 @@ class _FEMSimulator:
             if self._fixed[i] == 1:
                 self._diag[i] = 1.0
             else:
-                self._diag[i] = self._masses[i] + dt * dt * self._diag_K[i]
+                # max(mass, 0) because progressive deactivation can leave a
+                # vertex with a slightly NEGATIVE mass: it subtracts each
+                # deactivated tet's share, and a vertex whose every tet is
+                # gone lands near zero, where rounding in the subtract/add
+                # pair can tip it under. Measured after one cut: min mass
+                # -5.722e-06 against a median of 1.49, and 41 vertices at
+                # exactly zero.
+                d = ti.max(self._masses[i], 0.0) + dt * dt * self._diag_K[i]
+                # Such a vertex has no live element either, so diag_K is ~0
+                # and d is ~0. The old code handed that to
+                # z = r / ti.max(diag, 1e-30), which does not prevent a
+                # division by zero so much as manufacture 1e30: z reached
+                # 3.5e22, pAp went to -inf, and the truncation below halted
+                # the solve on iteration 1 -- every frame, after every cut,
+                # in every configuration. An identity row instead leaves the
+                # vertex out of the solve, which is correct, because a
+                # massless vertex with no element has no dynamics. 1e-12 is
+                # far below anything physical here; the smallest legitimate
+                # diagonal measured on an intact mesh is 7.7e-03.
+                self._diag[i] = d if d > 1e-12 else 1.0
 
     # ------------------------------------------------------------------
     # Force computation
@@ -778,7 +884,9 @@ class _FEMSimulator:
                 self._forces[verts[3]] -= f
 
         for i in range(n_v):
-            self._forces[i] += grav * self._masses[i]
+            # max(mass, 0): see _build_diag. A negative mass would be
+            # accelerated the wrong way by gravity.
+            self._forces[i] += grav * ti.max(self._masses[i], 0.0)
 
     @ti.kernel
     def _apply_spring_forces(self,
@@ -808,7 +916,35 @@ class _FEMSimulator:
             if self._fixed[i] == 1:
                 self._b[i] = ti.Vector([0.0, 0.0, 0.0])
             else:
-                self._b[i] = self._masses[i] * self.velocities[i] + dt * self._forces[i]
+                # max(mass, 0) to match the operator; see _build_diag.
+                self._b[i] = (ti.max(self._masses[i], 0.0) * self.velocities[i]
+                              + dt * self._forces[i])
+
+    def _warn_tangent_vs_poisson(self) -> None:
+        """
+        The dropped-dR tangent is safe at low Poisson ratio and a trap at high
+        one, so say which case this run is in rather than leaving it silent.
+
+        The badly linearised term scales as lambda/mu = 2 nu / (1 - 2 nu),
+        which is 1.5 at nu = 0.3 and 49 at nu = 0.49. Past roughly nu = 0.35
+        it dominates, the implicit step stops describing the forces it
+        integrates, and elements invert: measured at 9.6 per cent of elements
+        reversing at nu = 0.4 and 90.1 per cent at nu = 0.45, against 0.8 and
+        3.0 with the exact tangent (tools/probe_poisson_threshold.py).
+        """
+        if self._corotational_tangent or not self._volumetric:
+            return
+        nu = float(self._nu)
+        if nu < 0.35:
+            return
+        print(f"[FEM] WARNING: volumetric term on at nu={nu:.3g} with the "
+              f"corotational tangent OFF. The implicit step is linearised "
+              f"with the rotation held at rest, which is 66 to 103 per cent "
+              f"wrong once an element rotates, and at this Poisson ratio the "
+              f"volumetric term dominates: expect inverted elements (9.6 per "
+              f"cent reversing at nu=0.4, 90.1 at 0.45). Pass "
+              f"corotational_tangent=True, and expect the collar artifact to "
+              f"return with it.", flush=True)
 
     @ti.kernel
     def _cache_tangent(self, n_t: ti.i32):
@@ -1057,7 +1193,9 @@ class _FEMSimulator:
             if self._fixed[i] == 1:
                 ret[i] = vel[i]
             else:
-                ret[i] = self._masses[i] * vel[i]
+                # max(mass, 0) keeps A = M - dt^2 K positive semi-definite,
+                # which is the property CG needs; see _build_diag.
+                ret[i] = ti.max(self._masses[i], 0.0) * vel[i]
         for c in range(n_t):
             verts = self._tets[c]
             dv = ti.Matrix.zero(ti.f32, 3, 3)
@@ -1114,7 +1252,8 @@ class _FEMSimulator:
             if self._fixed[i] == 1:
                 self._mul_ans[i] = self._p[i]
             else:
-                self._mul_ans[i] = self._masses[i] * self._p[i]
+                # max(mass, 0); see _build_diag.
+                self._mul_ans[i] = ti.max(self._masses[i], 0.0) * self._p[i]
         for c in range(n_t):
             verts = self._tets[c]
             dv = ti.Matrix.zero(ti.f32, 3, 3)

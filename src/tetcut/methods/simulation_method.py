@@ -727,7 +727,7 @@ class FEMMethod(SimulationMethod):
             damping       = float(self._params.get('damping', 1.0)),
             volumetric    = bool(self._params.get('volumetric', True)),
             corotational_tangent = bool(
-                self._params.get('corotational_tangent', True)),
+                self._params.get('corotational_tangent', False)),
             tangent_psd   = bool(self._params.get('tangent_psd', True)),
             adaptive_substeps = int(
                 self._params.get('adaptive_substeps', 0)),
@@ -794,6 +794,12 @@ class FEMMethod(SimulationMethod):
             )
             if _femmod._FORCE_TRACE:
                 _sim._fcheck('apply_orphan_kinematics (orphan slaving)')
+        # Cut-vertex gate: hold not-yet-fully-born INTER/DUPs on their edge
+        # interpolation. Same pre-solve placement, and for the same reason.
+        # Orphans are excluded from the gate, so the two never fight.
+        self._gate_apply()
+        if _femmod._FORCE_TRACE:
+            _sim._fcheck('_gate_apply (cut-vertex gate)')
         self._simulator.step(
             dt,
             damping  = float(self._params.get('damping',  1.0)),
@@ -979,6 +985,38 @@ class FEMMethod(SimulationMethod):
 
         self._debug_frames_since_cut += 1
 
+    def _log_opening_impulse(self, above, below, step_speed: float) -> None:
+        """
+        MEASUREMENT ONLY. Per-vertex record of the opening velocity actually
+        delivered, signed along the cut normal (+ for the above half, - for the
+        below half), plus how many times each vertex was hit.
+
+        Why it is worth keeping. The opening impulse is a velocity ADDED to a
+        vertex, not a force the material can argue with. A vertex that is
+        stiffness-dominated converts it into deformation of its neighbourhood
+        within a step. A vertex where dt^2 k / m is below 1 cannot: it simply
+        keeps it, and successive ramp frames accumulate instead of being
+        absorbed. That difference is invisible unless the delivered total is
+        recorded, because the velocity field alone cannot say whether a vertex
+        is fast because it was pushed or fast because it was dragged.
+
+        Two numpy scatter-adds over a few hundred indices per frame.
+        """
+        try:
+            cap = self._simulator.positions.shape[0]
+            if getattr(self, '_opening_imp_sum', None) is None or \
+                    len(self._opening_imp_sum) != cap:
+                self._opening_imp_sum = np.zeros(cap, dtype=np.float64)
+                self._opening_imp_cnt = np.zeros(cap, dtype=np.int32)
+            a = np.asarray(above, dtype=np.int64)
+            b = np.asarray(below, dtype=np.int64)
+            np.add.at(self._opening_imp_sum, a,  step_speed)
+            np.add.at(self._opening_imp_sum, b, -step_speed)
+            np.add.at(self._opening_imp_cnt, a, 1)
+            np.add.at(self._opening_imp_cnt, b, 1)
+        except Exception:
+            pass
+
     def _process_opening_ramp(self) -> None:
         if not self._opening_ramp_queue:
             return
@@ -1010,11 +1048,15 @@ class FEMMethod(SimulationMethod):
                     below = np.asarray(below_list, dtype=np.int32)
                     self._simulator._add_vel_scalar(above,  float(dv[0]),  float(dv[1]),  float(dv[2]))
                     self._simulator._add_vel_scalar(below, -float(dv[0]), -float(dv[1]), -float(dv[2]))
+                    self._log_opening_impulse(above, below,
+                                              float(entry['step_speed']))
             else:
                 above = np.asarray(entry['above'], dtype=np.int32)
                 below = np.asarray(entry['below'], dtype=np.int32)
                 self._simulator._add_vel_scalar(above,  float(dv[0]),  float(dv[1]),  float(dv[2]))
                 self._simulator._add_vel_scalar(below, -float(dv[0]), -float(dv[1]), -float(dv[2]))
+                self._log_opening_impulse(above, below,
+                                          float(entry['step_speed']))
             entry['left'] -= 1
             if entry['left'] > 0:
                 active.append(entry)
@@ -1762,6 +1804,15 @@ class FEMMethod(SimulationMethod):
         self._orphan_masters = None
         self._orphan_offsets = None
         self._orphan_set     = set()
+        # Cut-vertex gate: strictly per-cut, rebuilt by _build_vertex_gate at
+        # the next superset init. Nothing here may survive into the next cut --
+        # the vertex index space itself changes.
+        self._gate_held  = None
+        self._gate_susp  = None
+        self._gate_total = None
+        self._gate_seen  = None
+        self._gate_dirty = True
+        self._slot_is_sliver = None
         if hasattr(self, '_full_inter_edge_lookup'):
             del self._full_inter_edge_lookup
         if hasattr(self, '_inter_vi_full'):
@@ -1884,6 +1935,13 @@ class FEMMethod(SimulationMethod):
         self._orphan_masters = None
         self._orphan_offsets = None
         self._orphan_set     = set()
+        # Cut-vertex gate (populated by _build_vertex_gate).
+        self._gate_held  = None
+        self._gate_susp  = None
+        self._gate_total = None
+        self._gate_seen  = None
+        self._gate_dirty = True
+        self._slot_is_sliver = None
         # Cleared here so a re-setup rebuilds it against the new topology.
         if hasattr(self, '_full_inter_edge_lookup'):
             del self._full_inter_edge_lookup
@@ -2155,7 +2213,13 @@ class FEMMethod(SimulationMethod):
                         'left':       ramp_frames,
                     })
 
-        return self.is_cut_complete(blade_travel)
+        done = self.is_cut_complete(blade_travel)
+        if done:
+            # Unconditional: a parent that never flips (blade stopped short, a
+            # schedule gap, a sliver-only neighbourhood) would otherwise hold
+            # its verts pinned for the rest of the session.
+            self._gate_release_all('cut complete')
+        return done
 
     def _build_parent_slot_lookups(self) -> None:
         """
@@ -2279,6 +2343,309 @@ class FEMMethod(SimulationMethod):
         self._active_verts_used    = active_verts_used
         self._split_mask           = np.zeros(len(self._pristine_tets), dtype=bool)
         self._superset_initialized = True
+        self._slot_parent          = parent_of_slot
+
+        self._build_vertex_gate()
+
+    # ------------------------------------------------------------------
+    # Cut-vertex gate
+    # ------------------------------------------------------------------
+    #
+    # THE BUG THIS EXISTS FOR. A vertex inserted at an edge crossing is shared
+    # by several parent tets, and under progressive cutting those parents are
+    # subdivided at different times -- up to ~1,500 frames apart on the bunny.
+    # _apply_split_mask_delta writes and UNPINS such a vertex when the FIRST
+    # parent flips, and newly_active_v excludes it from then on. It therefore
+    # moves freely under FEM for hundreds of frames while its unborn siblings'
+    # rest shapes still assume it sits at the edge interpolation. A later
+    # sibling is then born with geometry that does not correspond to its rest
+    # shape and fires a restoring impulse: measured at 1e+04 to 6.5e+05 against
+    # a mesh-typical nodal force of 15-20, which pins the vertex at v_max for
+    # up to 200 frames and throws it out of the surface. The drawn faces
+    # hanging off it are the jagged collar.
+    #
+    # Measured on the bunny, seed 5, over 734 activation events / 3,576 tets:
+    #
+    #   all verts written at birth       n=3163  stretch median 1.272  max 44.38
+    #   has a pre-existing live cut vert n= 413  stretch median 5.868  max 1.085e4
+    #
+    # and child/parent stretch is 1.000 for 99.6 per cent of the clean group,
+    # i.e. a cleanly born sub-tet inherits its parent's strain exactly.
+    #
+    # THE FIX. Hold the vertex on the live interpolation of its edge until
+    # every sub-tet that will ever own it has been born, then release. While
+    # held it is pinned (FEM never integrates it) and driven each step by
+    # _apply_edge_interp_kernel. Because subdivision is affine, a sub-tet born
+    # around a vertex sitting exactly on that interpolation has F identical to
+    # its parent's, so it inherits the parent's strain and fires no impulse at
+    # all -- not a smaller one.
+    #
+    # WHAT IT CHANGES BEHAVIOURALLY. A held DUP coincides with its INTER, so
+    # the halves cannot separate at a vertex whose subdivision is incomplete.
+    # The partially-cut region is genuinely stiffer than before and opens as
+    # the blade releases it rather than ahead of the blade. That is the
+    # intended physics, but it is a visible difference.
+    #
+    # WHAT IT DOES NOT FIX. Real deformation is inherited faithfully, so a
+    # parent already at 44x stretch still hands that to its children. The gate
+    # removes the artificial impulse, not the strain.
+
+    def _ensure_inter_lookup(self) -> None:
+        """
+        Build the per-full-vertex (vi, vj, t) tables, indexable by ANY vertex
+        in [0, n_full_v) with no DUP-resolution step at the call site: an ORIG
+        maps to itself at t=0, an INTER to its pristine edge endpoints, and a
+        DUP mirrors its shared INTER's entry.
+
+        Hoisted out of the two lazy copies that used to build it (one in
+        _ensure_full_precompute, reached only when the cut produced orphans,
+        and one in _apply_split_mask_delta) so the gate can build at superset
+        init without depending on either having run first.
+        """
+        if getattr(self, '_inter_vi_full', None) is not None:
+            return
+        total_v = int(self._full_final_pos.shape[0])
+        vi_full = np.arange(total_v, dtype=np.int64)
+        vj_full = np.arange(total_v, dtype=np.int64)
+        t_full  = np.zeros(total_v, dtype=np.float32)
+        nids = self._full_inter_nids
+        if len(nids) > 0:
+            vi_full[nids] = self._full_inter_vis
+            vj_full[nids] = self._full_inter_vjs
+            t_full[nids]  = self._full_inter_ts
+        shared = self._full_shared_arr
+        if len(shared) > 0:
+            dup_ids = self._full_shared_dup_arr
+            vi_full[dup_ids] = vi_full[shared]
+            vj_full[dup_ids] = vj_full[shared]
+            t_full[dup_ids]  = t_full[shared]
+        self._inter_vi_full = vi_full
+        self._inter_vj_full = vj_full
+        self._inter_t_full  = t_full
+
+    def _build_vertex_gate(self) -> None:
+        """
+        Set up the gate for one cut. Called at the end of _init_superset_layout,
+        so it is rebuilt per cut and carries no state across cuts or bakes.
+        """
+        # Default OFF: the gate targets birth-impulse strain, which is real
+        # and measured, but is not the collar artifact. See the flag comment
+        # in examples/fem_cut.py.
+        self._gate_enabled = bool(self._params.get('cut_vertex_gate', False))
+        n_full_v = int(self._full_final_pos.shape[0])
+        self._gate_total = np.zeros(n_full_v, dtype=np.int32)
+        self._gate_seen  = np.zeros(n_full_v, dtype=np.int32)
+        self._gate_held  = np.zeros(n_full_v, dtype=bool)
+        self._gate_susp  = np.zeros(n_full_v, dtype=bool)
+        self._gate_dirty = True
+        if not self._gate_enabled:
+            return
+
+        self._ensure_inter_lookup()
+        super_tets  = self._super_tets_ref
+        n_full_tets = len(self._full_all_tets)
+
+        # Slot -> sliver, as a mask. Also used by the per-delta accounting.
+        slot_is_sliver = np.zeros(len(super_tets), dtype=bool)
+        if self._sliver_slots is not None and len(self._sliver_slots) > 0:
+            slot_is_sliver[self._sliver_slots] = True
+        self._slot_is_sliver = slot_is_sliver
+
+        # The slots that will be live when the cut finishes: full-block rows
+        # (the fully-split mesh) minus slivers. Unsplit-block rows, which live
+        # at [n_full_tets:], are all inactive at the end by construction. This
+        # is the same good_end_slots set the orphan detector uses, and it must
+        # be: counting a sliver parent would gate a vertex forever, because
+        # _zero_W_rest_kernel guarantees that slot never activates.
+        good = np.zeros(len(super_tets), dtype=bool)
+        good[:n_full_tets] = True
+        good &= ~slot_is_sliver
+        if good.any():
+            self._gate_total = np.bincount(
+                super_tets[good].ravel(), minlength=n_full_v).astype(np.int32)
+
+        n_orig = int(self._full_n_orig)
+        held = np.zeros(n_full_v, dtype=bool)
+        held[n_orig:] = self._gate_total[n_orig:] > 0
+
+        # Orphans are excluded: they are already pinned and already driven, by
+        # _apply_orphan_kinematics_kernel. Two kinematic mechanisms writing the
+        # same vertex would mean whichever kernel ran last won.
+        oid = getattr(self, '_orphan_ids', None)
+        if oid is not None and len(oid) > 0:
+            held[np.asarray(oid, dtype=np.int64)] = False
+
+        # Never gate something that is already live.
+        held &= ~self._active_verts_used
+        self._gate_held = held
+
+        gated = np.where(held)[0].astype(np.int32)
+        if len(gated) > 0:
+            # Redundant with init_fixed[~active_verts_used] = 1 today, but the
+            # gate should not depend on that staying true.
+            self._simulator._pin_verts_kernel(gated)
+
+        # ---- Does the gate have anything to hold? ------------------------
+        # _gate_total counts SLOTS, and several sub-tets of the SAME pristine
+        # parent activate in one delta, so it overstates the wait. What decides
+        # whether the gate can hold a vertex at all is the number of DISTINCT
+        # parents it waits on: at 1, release happens in the same delta as birth
+        # and the gate is structurally a no-op for that vertex.
+        self._gate_step       = 0
+        self._gate_first_step = np.full(n_full_v, -1, dtype=np.int32)
+        self._gate_hold_sum   = 0
+        self._gate_hold_max   = 0
+        self._gate_hold_n     = 0
+        self._gate_hold_zero  = 0
+        n_par = np.zeros(n_full_v, dtype=np.int32)
+        if len(gated) > 0 and getattr(self, '_slot_parent', None) is not None:
+            gi = np.where(good)[0]
+            vflat = super_tets[gi].ravel().astype(np.int64)
+            pflat = np.repeat(self._slot_parent[gi].astype(np.int64), 4)
+            stride = int(pflat.max()) + 2 if len(pflat) else 2
+            uniq = np.unique(vflat * stride + pflat)
+            n_par = np.bincount(uniq // stride,
+                                minlength=n_full_v).astype(np.int32)
+        self._gate_n_parents = n_par
+        if len(gated) > 0:
+            gp = n_par[gated]
+            print(f"[CutGate] gating {len(gated):,} cut-made verts of "
+                  f"{n_full_v - n_orig:,} INTER+DUP", flush=True)
+            print(f"[CutGate]   slots awaited:   median {np.median(self._gate_total[gated]):.0f}"
+                  f"  max {int(self._gate_total[gated].max())}", flush=True)
+            print(f"[CutGate]   PARENTS awaited: median {np.median(gp):.0f}"
+                  f"  max {int(gp.max())}"
+                  f"  one-parent (gate is a no-op for these): "
+                  f"{int((gp <= 1).sum()):,} ({100.0 * (gp <= 1).mean():.1f}%)",
+                  flush=True)
+        else:
+            print("[CutGate] nothing to gate", flush=True)
+
+    def _gate_rebuild_compact(self) -> None:
+        """Flatten the held-and-not-suspended set into the kernel's arrays."""
+        eff = self._gate_held & ~self._gate_susp
+        v = np.where(eff)[0]
+        self._gate_c_v  = v.astype(np.int32)
+        self._gate_c_vi = self._inter_vi_full[v].astype(np.int32)
+        self._gate_c_vj = self._inter_vj_full[v].astype(np.int32)
+        self._gate_c_t  = self._inter_t_full[v].astype(np.float32)
+        self._gate_dirty = False
+
+    def _gate_apply(self) -> None:
+        """
+        One kernel dispatch per step while a cut is in progress, ~0.16 ms.
+        Runs BEFORE the solve, for the same reason the orphan kinematics does:
+        the imposed position is then seen by _get_force and the body responds
+        inside the stable implicit step, instead of being hit by an explicit,
+        un-damped correction after the integrate.
+        """
+        if not getattr(self, '_gate_enabled', False):
+            return
+        self._gate_step += 1
+        if self._gate_held is None or not self._gate_held.any():
+            return
+        if self._gate_dirty:
+            self._gate_rebuild_compact()
+        self._simulator.apply_edge_interp(
+            self._gate_c_v, self._gate_c_vi, self._gate_c_vj, self._gate_c_t)
+
+    def _gate_release(self, verts) -> None:
+        """
+        Release verts from the gate and hand them to FEM. No state write is
+        needed: _gate_apply already placed them on the interpolation this
+        frame, which is exactly where their newly born sub-tets expect them.
+        """
+        v = np.asarray(verts, dtype=np.int64)
+        if len(v) == 0:
+            return
+        # How long the gate actually held each vertex, which is the only
+        # number that says whether it did anything. A hold of 0 means the
+        # vertex was born and released in the same delta: correct, but
+        # indistinguishable from the old behaviour.
+        fs = self._gate_first_step[v]
+        seen = fs >= 0
+        if seen.any():
+            hold = (self._gate_step - fs[seen]).astype(np.int64)
+            self._gate_hold_sum  += int(hold.sum())
+            self._gate_hold_n    += int(len(hold))
+            self._gate_hold_max   = max(self._gate_hold_max, int(hold.max()))
+            self._gate_hold_zero += int((hold <= 0).sum())
+        self._gate_held[v] = False
+        self._gate_susp[v] = False
+        self._gate_dirty = True
+        self._simulator.set_fixed(v.astype(np.int32), 0)
+
+    def _gate_release_all(self, reason: str) -> None:
+        """
+        Unconditional release. Called when the cut completes, so that a blade
+        which stops short -- or a schedule that never flips some parent -- can
+        never leave a vertex pinned for the rest of the session.
+        """
+        if not getattr(self, '_gate_enabled', False):
+            return
+        if getattr(self, '_gate_held', None) is None:
+            return
+        rest = np.where(self._gate_held)[0]
+        if len(rest) > 0:
+            print(f"[CutGate] releasing {len(rest):,} still-gated verts ({reason})",
+                  flush=True)
+            self._gate_release(rest)
+        n = int(getattr(self, '_gate_hold_n', 0))
+        if n > 0:
+            _z = int(self._gate_hold_zero)
+            print(f"[CutGate] held {n:,} verts: mean "
+                  f"{self._gate_hold_sum / n:.1f} frames, max "
+                  f"{self._gate_hold_max:,}; released same-frame as birth "
+                  f"{_z:,} ({100.0 * _z / n:.1f}%)", flush=True)
+
+    def gate_suspend(self, verts) -> np.ndarray:
+        """
+        Stop driving `verts` from the gate and unpin them, so an interactive
+        drag can move them. Returns the subset actually suspended, to be handed
+        back to gate_resume.
+
+        This mirrors what drag_begin already does for orphan slaving: without
+        it the per-step kinematics would overwrite the drag every frame and the
+        vertex would look immovable.
+        """
+        if not getattr(self, '_gate_enabled', False):
+            return np.zeros(0, dtype=np.int64)
+        if getattr(self, '_gate_held', None) is None or len(verts) == 0:
+            return np.zeros(0, dtype=np.int64)
+        v = np.asarray(verts, dtype=np.int64)
+        v = v[(v >= 0) & (v < len(self._gate_held))]
+        v = v[self._gate_held[v] & ~self._gate_susp[v]]
+        if len(v) == 0:
+            return v
+        self._gate_susp[v] = True
+        self._gate_dirty = True
+        self._simulator.set_fixed(v.astype(np.int32), 0)
+        return v
+
+    def gate_resume(self, verts) -> None:
+        """
+        Undo gate_suspend. Verts whose last parent was born during the drag are
+        released for good rather than re-pinned -- which is also what stops a
+        drag leaving a vertex frozen: drag_end restores the fixed flags it
+        saved, and a vertex released mid-drag was saved as fixed=1. Calling
+        this AFTER that restore is what corrects it.
+        """
+        if not getattr(self, '_gate_enabled', False):
+            return
+        if getattr(self, '_gate_held', None) is None or len(verts) == 0:
+            return
+        v = np.asarray(verts, dtype=np.int64)
+        v = v[(v >= 0) & (v < len(self._gate_held))]
+        if len(v) == 0:
+            return
+        self._gate_susp[v] = False
+        still = v[self._gate_held[v]]
+        freed = v[~self._gate_held[v]]
+        if len(still) > 0:
+            self._simulator._pin_verts_kernel(still.astype(np.int32))
+        if len(freed) > 0:
+            self._simulator.set_fixed(freed.astype(np.int32), 0)
+        self._gate_dirty = True
 
     def _apply_split_mask_delta(self, new_mask: np.ndarray) -> None:
         """
@@ -2328,34 +2695,9 @@ class FEMMethod(SimulationMethod):
             n_orig = self._full_n_orig
             n_split = self._full_n_split
 
-            # Precomputed once at ensure_full_precompute (numpy arrays).
-            nids = self._full_inter_nids
-            vis  = self._full_inter_vis
-            vjs  = self._full_inter_vjs
-            ts   = self._full_inter_ts
-
-            # Map each newly-active vert to (vi, vj, t). DUPs map back to their INTER.
-            # Build a per-full-vert lookup for (vi, vj, t) that supports both INTER and DUP.
-            if not hasattr(self, '_inter_vi_full') or self._inter_vi_full is None:
-                total_v = int(self._full_final_pos.shape[0])
-                vi_full = np.arange(total_v, dtype=np.int64)
-                vj_full = np.arange(total_v, dtype=np.int64)
-                t_full  = np.zeros(total_v, dtype=np.float32)
-                # INTERs
-                if len(nids) > 0:
-                    vi_full[nids] = vis
-                    vj_full[nids] = vjs
-                    t_full[nids]  = ts
-                # DUPs: mirror their INTER's (vi, vj, t)
-                shared = self._full_shared_arr
-                if len(shared) > 0:
-                    dup_ids = self._full_shared_dup_arr
-                    vi_full[dup_ids] = vi_full[shared]
-                    vj_full[dup_ids] = vj_full[shared]
-                    t_full[dup_ids]  = t_full[shared]
-                self._inter_vi_full = vi_full
-                self._inter_vj_full = vj_full
-                self._inter_t_full  = t_full
+            # Map each newly-active vert to (vi, vj, t). DUPs map back to
+            # their INTER. Indexable by any vert in [0, n_full_v).
+            self._ensure_inter_lookup()
 
             na_v = newly_active_v.astype(np.int64)
             is_new_vert = na_v >= n_orig   # skip ORIGs (already active from B-press)
@@ -2375,15 +2717,52 @@ class FEMMethod(SimulationMethod):
                 pos_new = cur_pristine_pos[via] * (1.0 - t) + cur_pristine_pos[vjb] * t
                 vel_new = cur_pristine_vel[via] * (1.0 - t) + cur_pristine_vel[vjb] * t
 
+                # Under the gate a cut-made vert stays PINNED at birth: it is
+                # written here (the same interpolation the gate would impose)
+                # but only released once every one of its sub-tets has been
+                # born. Unpinning at first activation is the bug this guards.
+                if (getattr(self, '_gate_enabled', False)
+                        and getattr(self, '_gate_held', None) is not None):
+                    fixed_arr = self._gate_held[na_v].astype(np.int32)
+                else:
+                    fixed_arr = np.zeros(len(na_v), dtype=np.int32)
+
                 self._simulator.write_vert_state(
                     indices    = na_v.astype(np.int32),
                     positions  = pos_new.astype(np.float32),
                     velocities = vel_new.astype(np.float32),
-                    fixed      = np.zeros(len(na_v), dtype=np.int32),
+                    fixed      = fixed_arr,
                 )
 
         # Flip tet activations on the FEM.
         self._simulator.flip_tets_delta(deact_slots, act_slots)
+
+        # Gate accounting: tick off the sub-tets that just came alive, and
+        # release any vert that was waiting only on them. Sliver slots are
+        # excluded because _zero_W_rest_kernel makes flip_tets_delta a no-op
+        # for them -- counting one would gate its verts for ever.
+        if (getattr(self, '_gate_enabled', False)
+                and getattr(self, '_gate_held', None) is not None
+                and len(act_slots) > 0):
+            n_full_tets = len(self._full_all_tets)
+            good_act = act_slots[(act_slots < n_full_tets)
+                                 & ~self._slot_is_sliver[act_slots]]
+            if len(good_act) > 0:
+                np.add.at(self._gate_seen,
+                          self._super_tets_ref[good_act].ravel().astype(np.int64), 1)
+                # Stamp the step at which each vert's FIRST parent was born.
+                # That instant is where the old code unpinned it, so the hold
+                # measured from here is exactly the drift window the gate is
+                # meant to close.
+                _first = np.where(self._gate_held
+                                  & (self._gate_seen > 0)
+                                  & (self._gate_first_step < 0))[0]
+                if len(_first) > 0:
+                    self._gate_first_step[_first] = self._gate_step
+                done = np.where(self._gate_held
+                                & (self._gate_seen >= self._gate_total))[0]
+                if len(done) > 0:
+                    self._gate_release(done)
 
         # Update the maintained active-verts mask.
         if len(act_verts_unique) > 0:
@@ -2628,6 +3007,156 @@ class FEMMethod(SimulationMethod):
         self._build_sliver_and_orphan_data()
         self._build_render_precompute_cache()
 
+    # Rest volume below which _init_tet_data zeroes B, so an element kept back
+    # under this would be live and still carry no stiffness: it would reconnect
+    # the topology and nothing else.
+    _RECONNECT_W_FLOOR = 1e-11
+
+    def _reconnect_islands(self, super_tets, is_sliver, vols, n_full_tets):
+        """
+        Keep back the culled elements that are load-bearing.
+
+        THE PROBLEM. Sliver culling decides per element, on volume. That is a
+        local decision with a global consequence nothing was checking: it can
+        leave a connected group of live elements attached to the rest of the
+        mesh through only one vertex, or one edge. Corotational FEM has exactly
+        zero stiffness against rigid rotation, so such a group spins about its
+        attachment at no energy cost -- three rotational zero modes for a point
+        attachment, one for an edge. Nothing restores them; only the global
+        damping term removes the motion. Any disturbance sets them swinging and
+        they carry their drawn faces out of the surface, which is the jagged
+        collar.
+
+        Measured directly on one of them (bunny, seed 5), via the patch-mode
+        report in the pick inspector: three softest stiffnesses of 1.00e-04,
+        2.07e-04 and 3.98e-04 against a stiffest of 1.51e+04, a ratio of
+        6.7e-09 which is float32 noise, with the softest mode 100 per cent a
+        rigid rotation and the single attaching vertex moving exactly 0.000.
+
+        WHY THE EXISTING CHECKS MISSED IT. The orphan detector handles the
+        zero-dimensional case, a vertex left with no live element at all. The
+        `min_active_tets` hinge fix counts live elements at a vertex. Both are
+        counts, and a count cannot see connectivity: a vertex can own two live
+        elements and still be free to rotate, because those two elements are
+        the whole island.
+
+        WHAT THIS DOES. Before the sliver set is committed, find those groups
+        and, for each, reinstate the single best culled element that reattaches
+        it. "Best" is the largest rest volume among elements that touch both
+        the island and something outside it which is not already an attachment
+        vertex, so reinstating one genuinely adds attachment rather than
+        re-joining the island to itself. Iterated, because reinstating an
+        element changes the live set.
+
+        MEASURED COST ON THE BUNNY (seed 5): 17 components, 19 elements, 67
+        vertices, 19 spurious zero modes, out of 175,371 live elements. All 17
+        reconnectable. The reinstated elements have rest volumes from 4.277e-06
+        to 9.949e-06 against a `sliver_vol_threshold` of 1e-5, so every one was
+        culled by a hair, and against a median live element of 6.5e-05 they are
+        7 to 15 times small -- small elements, not degenerate ones. The set is
+        identical at 17, 33, 50, 67 and 83 per cent of the cut and at the end,
+        so it is fully determined here and needs no per-frame maintenance.
+
+        THIS IS CELL AGGLOMERATION, CRUDELY. In the CutFEM literature the two
+        standard remedies for a badly supported cut region are ghost penalty
+        (weak: a stabilisation term letting it borrow stability from a well
+        supported neighbour) and agglomeration (strong: merge it into one).
+        Burman and co-authors argue agglomeration handles small cut cells and
+        topological changes together, independent of discretization, which is
+        this situation. Keeping an element rather than merging it is the crude
+        form. The weak alternative is TODO-HINGE's soft coupling, not used here
+        because it needs a tuned stiffness, touches the solver hot path, and
+        carries a documented locking risk.
+        """
+        import time as _time
+
+        from tetcut.cutting.connectivity import find_underattached_components
+
+        is_sliver = np.asarray(is_sliver).copy()
+        n_full_v = int(self._full_final_pos.shape[0])
+        end_active = np.zeros(len(super_tets), dtype=bool)
+        end_active[:n_full_tets] = True
+
+        t0 = _time.perf_counter()
+        kept_total, stuck, per_pass = 0, [], []
+        _MAX_PASSES = 12
+        for _pass in range(_MAX_PASSES):
+            live = end_active & ~is_sliver
+            isl = find_underattached_components(super_tets, live, n_full_v,
+                                                verbose=False)
+            if not isl:
+                stuck = []
+                break
+            # Only full-block rows can be reinstated: an unsplit-block row is
+            # inactive at the end of the cut by construction, so un-culling one
+            # would reconnect nothing.
+            dead = np.where(end_active & is_sliver)[0]
+            all_iv = (np.unique(np.concatenate([c['verts'] for c in isl]))
+                      if len(dead) else np.zeros(0, dtype=np.int64))
+            if len(dead):
+                dead = dead[np.isin(super_tets[dead], all_iv).any(axis=1)]
+            if len(dead) == 0:
+                stuck = isl
+                break
+            drows = super_tets[dead]
+            dvol = np.asarray(vols)[dead]
+            # Reinstating an element also makes ITS vertices live. A vertex
+            # that had no live element before was an orphan and harmless;
+            # promoted into a one-element group it can become a fresh island,
+            # which is what made the first version converge slowly. So prefer
+            # a candidate that introduces no new live vertices, and only fall
+            # back on volume within that preference.
+            live_vert = np.zeros(n_full_v, dtype=bool)
+            live_vert[super_tets[live].ravel()] = True
+            n_new = (~live_vert[drows]).sum(axis=1).astype(np.float64)
+            score = dvol - 1.0 * n_new          # dvol is ~1e-5, so n_new wins
+
+            kept, stuck = [], []
+            for c in isl:
+                in_g = np.isin(drows, c['verts'])
+                out_g = ~in_g & ~np.isin(drows, c['attach'])
+                m = (in_g.any(axis=1) & out_g.any(axis=1)
+                     & (dvol > self._RECONNECT_W_FLOOR))
+                if not m.any():
+                    stuck.append(c)
+                    continue
+                kept.append(int(dead[int(np.argmax(np.where(m, score,
+                                                            -np.inf)))]))
+            if not kept:
+                break
+            is_sliver[np.asarray(kept, dtype=np.int64)] = False
+            per_pass.append((len(isl), len(set(kept))))
+            kept_total += len(set(kept))
+        else:
+            print(f"[Islands] WARNING: still reconnecting after "
+                  f"{_MAX_PASSES} passes; each pass is creating new "
+                  f"components rather than converging", flush=True)
+        dt = _time.perf_counter() - t0
+
+        if kept_total == 0 and not stuck:
+            print(f"[Islands] no under-attached components; nothing kept back "
+                  f"({dt:.2f}s)", flush=True)
+        else:
+            # Per-pass counts are the convergence trace: found -> kept, pass by
+            # pass. Reinstating an element can promote a vertex that had no
+            # live element into a new small group, so this is expected to take
+            # more than one pass; what it must not do is stay flat or grow.
+            trace = ' -> '.join(f"{f}/{k}" for f, k in per_pass)
+            print(f"[Islands] kept back {kept_total} culled element(s) to "
+                  f"reattach components that would otherwise rotate freely, "
+                  f"in {len(per_pass)} pass(es) [found/kept: {trace}] "
+                  f"({dt:.2f}s)", flush=True)
+        for c in stuck:
+            # Loud on purpose. The fallback for this case -- deactivating the
+            # whole component so its verts become true orphans -- is NOT
+            # implemented, because it never triggered on any mesh measured so
+            # far and an untested path that never runs is worse than none.
+            print(f"[Islands] WARNING: a {len(c['slots'])}-element component "
+                  f"attached at {list(map(int, c['attach']))} has no usable "
+                  f"reconnecting element and keeps "
+                  f"{c['zero_modes']} rotational zero mode(s)", flush=True)
+        return is_sliver
+
     def _build_sliver_and_orphan_data(self) -> None:
         """
         Identify sliver sub-tets in the full-split superset (pristine volume
@@ -2785,6 +3314,23 @@ class FEMMethod(SimulationMethod):
             is_sliver = is_sliver | row_inert
             print(f"[ResidentBake] threaded {int(row_inert.sum()):,} persistent-"
                   f"inert rows into cut sliver mask", flush=True)
+
+        # Sliver culling is decided per element, on volume. Before committing
+        # it, check what it does to CONNECTIVITY and keep back the elements
+        # that are load-bearing. See _reconnect_islands.
+        #
+        # OFF BY DEFAULT. It works -- 17 under-attached components down to 0,
+        # and the vertex that was visibly swinging on the collar stopped --
+        # but it only removes the topologically detectable part of the
+        # problem, the visible improvement is partial, and the detection pass
+        # runs inside this function, which fires at the first blade advance
+        # and so lands as a stall mid-cut (and again at every later cut and
+        # bake). With the corotational tangent also off by default, rotational
+        # zero modes are damped into invisibility anyway and this buys little
+        # for what it costs. Turn both on together, not one without the other.
+        if bool(self._params.get('island_reconnect', False)):
+            is_sliver = self._reconnect_islands(super_tets, is_sliver, vols,
+                                                n_full_tets)
 
         self._sliver_slots = np.where(is_sliver)[0].astype(np.int32)
 

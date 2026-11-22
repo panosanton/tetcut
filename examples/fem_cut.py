@@ -187,10 +187,10 @@ def main():
     parser.add_argument('--poisson-ratio', dest='poisson_ratio', type=float,
                         default=0.3,
                         help='Poisson ratio (default: 0.3, realised exactly, '
-                             'about 3 percent too stiff from locking). 0.45 is '
-                             'stable since the tangent fix but 26 percent too '
-                             'stiff; 0.49 is 64 percent. INERT under '
-                             '--no-volumetric.')
+                             'about 3 percent too stiff from locking). 0.45 '
+                             'is 26 percent too stiff and 0.49 is 64 percent, '
+                             'and both need --corotational-tangent to stay '
+                             'stable. INERT under --no-volumetric.')
     parser.add_argument('--young-modulus', dest='young_modulus', type=float,
                         default=None,
                         help='Young modulus in Pa (default: 3.5714e4, the '
@@ -212,21 +212,60 @@ def main():
     # det(F) from -20.9 to -3.0. It costs +4.0% per step. It does NOT cure
     # locking: nu=0.45 becomes usable, not correct.
     #
-    # --corotational-tangent is kept as an accepted no-op so older commands
-    # and scripts still run; --no-corotational-tangent restores the tangent
-    # every result before this was measured with.
+    # OFF by default, which is a trade rather than an oversight. The exact
+    # tangent is CORRECT about rigid rotation, which costs no energy in a
+    # corotational model, so it offers no resistance to the rotational zero
+    # modes that sliver culling leaves behind and the collar artifact becomes
+    # visible. The default tangent wrongly penalises rotation and so damps
+    # those modes by m/(m + dt^2|K|) per step, hiding the artifact rather than
+    # fixing it. That is acceptable at the default nu = 0.3, where
+    # lambda/mu = 1.5; above about nu = 0.35 the volumetric term dominates the
+    # badly linearised part and elements invert, so turn it back on there.
+    # _warn_tangent_vs_poisson() says so at startup.
     parser.add_argument('--corotational-tangent', dest='corotational_tangent',
-                        action='store_true', default=True,
-                        help='Include dR/dF in the implicit Jacobian. Now the '
-                             'default, so this flag changes nothing; kept so '
-                             'existing commands still run.')
+                        action='store_true', default=False,
+                        help='Include dR/dF in the implicit Jacobian. More '
+                             'accurate, and REQUIRED above nu~0.35 with '
+                             '--volumetric: without it 9.6 per cent of '
+                             'elements reverse at nu=0.4 and 90.1 at 0.45. '
+                             'Expect the collar artifact to become visible, '
+                             'since this tangent stops damping rotational '
+                             'zero modes; pair with --island-reconnect.')
     parser.add_argument('--no-corotational-tangent', dest='corotational_tangent',
                         action='store_false',
-                        help='Hold the rotation at the rest shape in the '
-                             'implicit Jacobian, which is what every result '
-                             'before the oscillation work was measured with. '
-                             'Expect the volumetric term to oscillate at a '
-                             'Poisson ratio of 0.4 or above.')
+                        help='Now the default; kept so existing commands and '
+                             'scripts still run.')
+    # OFF by default and UNVALIDATED. It holds a cut-made vertex pinned to its
+    # edge interpolation until every one of its sub-tets has been born, which
+    # removes a measured defect: 413 of 3,576 elements are born around an
+    # already-drifted cut vertex at a median stretch of 5.9 and a max of
+    # 1.08e4, against 1.27 for the 3,163 born cleanly. But that is NOT the
+    # cause of the collar artifact, which turned out to be freely rotating
+    # islands left by sliver culling (tools/probe_islands.py). Default off so
+    # the island fix can be attributed cleanly; re-validate with
+    # tools/probe_flyer.py on its own before turning it on.
+    # OFF by default. Sliver culling can leave small groups of elements joined
+    # to the mesh by one vertex or one edge, which corotational FEM lets
+    # rotate at zero energy cost: 17 such groups on the bunny, 19 spurious
+    # rotational zero modes (tools/probe_islands.py). Keeping back 30 culled
+    # elements removes all of them and stopped the vertex that was visibly
+    # swinging, but the remaining jaggedness is the same mechanism below the
+    # topological threshold, and the detection pass stalls the cut when it
+    # runs. With --corotational-tangent also off those modes are damped into
+    # invisibility anyway. Enable both together or neither.
+    parser.add_argument('--island-reconnect', dest='island_reconnect',
+                        action='store_true', default=False,
+                        help='Check connectivity before committing the sliver '
+                             'cull and keep back elements whose removal would '
+                             'leave a group attached by fewer than three '
+                             'vertices. Pair with --corotational-tangent.')
+    parser.add_argument('--cut-gate', dest='cut_vertex_gate',
+                        action='store_true', default=False,
+                        help='UNVALIDATED, off by default: hold a cut-made '
+                             'vertex on its edge interpolation until every '
+                             'one of its sub-tets has been born, instead of '
+                             'releasing it at the first. Targets birth-impulse '
+                             'strain, not the collar artifact.')
     # The exact tangent on its own is NOT safe to solve with: it has negative
     # eigenvalues wherever an element is in compression, which makes
     # A = M - dt^2 K indefinite and conjugate gradient invalid. Measured in
@@ -516,6 +555,8 @@ def main():
         'volumetric':    args.volumetric,
         'corotational_tangent': args.corotational_tangent,
         'tangent_psd':       args.tangent_psd,
+        'cut_vertex_gate':   args.cut_vertex_gate,
+        'island_reconnect':  args.island_reconnect,
         'adaptive_substeps': args.adaptive_substeps,
         'osc_threshold':     args.osc_threshold,
         'osc_hold_frames':   args.osc_hold_frames,

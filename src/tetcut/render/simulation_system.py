@@ -1681,6 +1681,15 @@ def _setup_progressive_cut(comp: TaichiSimulationComponent,
     comp.blade_cut_completed = False   # reset -- new cut in progress
     comp._step_timing_left  = 5  # time the first 5 step() calls to expose first-touch JIT
 
+    # Frames and wall time spent with the blade travelling, reported at
+    # completion. Wall time is accumulated per advancing frame rather than
+    # taken as (end - start), so pausing the blade with B does not inflate it;
+    # any single gap over half a second is treated as a pause or a setup hitch
+    # and dropped.
+    comp._blade_frames   = 0
+    comp._blade_wall     = 0.0
+    comp._blade_last_t   = None
+
     # Warm-up step: trigger first-touch JIT of the FEM per-frame kernels while
     # the user is still inside the setup hitch. Without this the camera freezes
     # for ~1-5s on the first interactive frame after setup_cut returns.
@@ -1709,6 +1718,15 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
     """
     normal    = np.array(comp.cut_plane_normal, dtype=np.float32)
     normal   /= np.linalg.norm(normal)
+
+    _now = time.perf_counter()
+    comp._blade_frames = getattr(comp, '_blade_frames', 0) + 1
+    _last = getattr(comp, '_blade_last_t', None)
+    if _last is not None:
+        _gap = _now - _last
+        if _gap < 0.5:
+            comp._blade_wall = getattr(comp, '_blade_wall', 0.0) + _gap
+    comp._blade_last_t = _now
 
     comp.blade_travel += comp.blade_speed * float(dt)
 
@@ -1808,8 +1826,12 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
         # toggling the resume/pause state.
         comp.blade_cut_completed = True
         n_broken = sum(1 for p in comp._seam_pairs if p['broken'])
+        _bf = int(getattr(comp, '_blade_frames', 0))
+        _bw = float(getattr(comp, '_blade_wall', 0.0))
         print(f"[Blade] Cut complete — {n_broken:,} seam springs broken. "
               f"Press B (with a new cut plane) to start another cut.")
+        print(f"[Blade] Sweep took {_bf:,} frames and {_bw:.1f} s of wall "
+              f"clock, {(_bw / _bf * 1000.0 if _bf else 0.0):.1f} ms per frame.")
 
         # Sanity-check the surface on the KNOWN-GOOD state, the instant cut 1
         # finishes (measurement only). If this reports NOT clean here, the probe

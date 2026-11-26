@@ -240,8 +240,17 @@ def main():
     # ---- Phase 3: blade sweep --------------------------------------------
     # Mirrors _setup_progressive_cut's start-position logic: in progressive
     # mode there are no seam pairs yet, so fall back to the earliest scheduled
-    # split, otherwise the blade burns thousands of frames traveling to the
-    # mesh from travel=0.
+    # split.
+    #
+    # Starting from travel=0 would NOT make the blade approach the mesh, and an
+    # earlier version of this comment saying so was wrong (it misled a thesis
+    # paragraph before being caught). travel_dist is a SIGNED projection from
+    # the cut-plane origin, and _random_cut_plane puts that origin within 0.7
+    # units of the mesh centre with blade_dir orthogonal to the normal, so
+    # travel=0 sits mid-body. The real failure mode is the opposite one: every
+    # pair on the negative half satisfies travel_dist <= 0 and would fire on
+    # frame one, so half the wound would open instantly and the sweep would
+    # cover only the positive half.
     blade_travel = method.initial_blade_travel
     if blade_travel == 0.0 and getattr(method, '_progressive_cut', False):
         sched, cross = method._split_schedule, method._crossing_mask

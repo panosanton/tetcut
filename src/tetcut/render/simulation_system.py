@@ -44,6 +44,34 @@ import time
 # Gate the B-press cProfile + ti.profiler dump behind the package-wide
 # --profile-kernels flag (see tetcut/__init__.py).
 from tetcut import PROFILE_KERNELS as _PROFILE_KERNELS
+from tetcut import bench_utils as _bench
+
+# Run log. Off unless --bench-json <path> was passed, in which case every
+# interactive figure this file produces -- per-phase frame times and the fps
+# they imply, cut setup, the blade sweep, memory, the surface audit -- is
+# written to that file as well as printed. Reading these numbers off the
+# terminal is how several of them ended up misattributed in the write-up.
+_METER = _bench.install()
+
+
+def _active_counts(comp):
+    """(n_verts, n_tets) currently simulated, by whichever name the backend uses."""
+    sim = getattr(comp, 'simulator', None)
+    n_v = getattr(comp.method, 'vertex_count', None)
+    n_t = None
+    for name in ('_n_tets', 'n_tets'):
+        n_t = getattr(sim, name, None)
+        if n_t is not None:
+            break
+    try:
+        n_v = int(n_v) if n_v is not None else None
+    except (TypeError, ValueError):
+        n_v = None
+    try:
+        n_t = int(n_t) if n_t is not None else None
+    except (TypeError, ValueError):
+        n_t = None
+    return n_v, n_t
 
 import glfw
 import taichi as ti
@@ -287,6 +315,43 @@ class TaichiSimulationSystem(System):
         comp: TaichiSimulationComponent
         mesh_comp: StaticMeshComponent
         comp, mesh_comp = components
+
+        # Run log: classify the frame before anything else can change state.
+        # "uncut" is before any cut has been set up, "cutting" is while the
+        # blade is travelling, "settled" is after it finishes. `ts` is the
+        # framework's real frame delta, which is the only honest fps source;
+        # it is meaningless as a benchmark with vsync on, so the log records
+        # argv for the reader to check that --no-vsync was passed.
+        if _METER is not None:
+            if getattr(comp, 'blade_is_active', False):
+                _phase = 'cutting'
+            elif getattr(comp, '_n_orig', None) is None:
+                _phase = 'uncut'
+            else:
+                _phase = 'settled'
+            _METER.tick(ts, _phase)
+            _seen = getattr(self, '_bench_phases_seen', None)
+            if _seen is None:
+                _seen = self._bench_phases_seen = set()
+            if _phase not in _seen:
+                _seen.add(_phase)
+                _nv, _nt = _active_counts(comp)
+                _bench.record_event('phase_begin', phase=_phase,
+                                    n_verts=_nv, n_tets=_nt)
+                # What the solver is actually running, not what was asked for.
+                # mu, lambda and the realised (E, nu) differ from the supplied
+                # pair whenever the volumetric term is off, and mistaking one
+                # for the other cost the write-up a round of corrections.
+                if not getattr(self, '_bench_material_done', False):
+                    self._bench_material_done = True
+                    _eff = getattr(comp.simulator, 'effective_constants', None)
+                    if callable(_eff):
+                        try:
+                            _bench.record_event('realised_material', **_eff())
+                        except Exception as _e:               # noqa: BLE001
+                            _bench.record_event('realised_material',
+                                                error=repr(_e))
+                _bench.mem_report(f'phase:{_phase}', comp.simulator)
 
         if comp.simulator is None:
             return
@@ -882,10 +947,24 @@ class TaichiSimulationSystem(System):
         if not hasattr(self, '_fc'):
             self._fc = 0
         self._fc += 1
-        if self._fc % 10 == 0 and getattr(comp, 'blade_is_active', False):
+        if self._fc % 10 == 0 and (getattr(comp, 'blade_is_active', False)
+                                   or _METER is not None):
             ti.sync()  # ensure all GPU work up to here is done, for honest timings
             t_end = time.perf_counter()
             blade_ms = (t_blade1 - t_blade0) * 1000
+            if _METER is not None:
+                # Every phase, not just cutting: the settled frame costing
+                # about twice the uncut one is an open question in Chapter 6,
+                # and it is only answerable with the breakdown beside it.
+                _METER.tick_parts(_phase, {
+                    'blade':       t_blade1 - t_blade0,
+                    'sim':         t1 - t0,
+                    'readback':    t2 - t1,
+                    'normals':     t3 - t2,
+                    'vbo_upload':  t4 - t3,
+                    'gpu_sync':    t_end - t4,
+                    'frame_total': t_end - t_blade0,
+                })
             # [Frame N] per-10-frames timing (commented out to reduce noise;
             # uncomment to profile the interactive frame breakdown).
             # print(
@@ -1640,6 +1719,9 @@ def _setup_progressive_cut(comp: TaichiSimulationComponent,
         print("[Blade] No tetrahedra.")
         return
 
+    _setup_t0 = time.perf_counter()
+    _setup_nv0, _setup_nt0 = _active_counts(comp)
+
     origin = np.array(comp.cut_plane_origin, dtype=np.float32)
     normal = np.array(comp.cut_plane_normal,  dtype=np.float32)
     normal /= np.linalg.norm(normal)
@@ -1689,6 +1771,29 @@ def _setup_progressive_cut(comp: TaichiSimulationComponent,
     comp._blade_frames   = 0
     comp._blade_wall     = 0.0
     comp._blade_last_t   = None
+    comp._blade_first_t  = None
+    comp._blade_dropped  = 0.0
+    comp._blade_travel_start = float(comp.blade_travel)
+
+    # Cut setup is the one-off cost Chapter 6 reports per mesh. Timed here
+    # rather than by a stopwatch on the terminal, and recorded with the mesh
+    # sizes either side of it so the figure cannot be detached from its mesh.
+    ti.sync()
+    _setup_nv1, _setup_nt1 = _active_counts(comp)
+    _bench.record_event(
+        'cut_setup',
+        seconds=time.perf_counter() - _setup_t0,
+        cut_index=int(getattr(comp.method, '_cut_count', 0) or 0),
+        n_verts_before=_setup_nv0, n_tets_before=_setup_nt0,
+        n_verts_after=_setup_nv1, n_tets_after=_setup_nt1,
+        blade_travel_start=comp._blade_travel_start,
+        cut_plane_origin=[float(x) for x in np.asarray(comp.cut_plane_origin).ravel()],
+        cut_plane_normal=[float(x) for x in np.asarray(comp.cut_plane_normal).ravel()],
+        blade_travel_dir=[float(x) for x in np.asarray(comp.blade_travel_dir).ravel()],
+    )
+    if _METER is not None:
+        # nvidia-smi is a subprocess and this prints, so only when logging.
+        _bench.mem_report('after cut setup', comp.simulator)
 
     # Warm-up step: trigger first-touch JIT of the FEM per-frame kernels while
     # the user is still inside the setup hitch. Without this the camera freezes
@@ -1721,11 +1826,19 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
 
     _now = time.perf_counter()
     comp._blade_frames = getattr(comp, '_blade_frames', 0) + 1
+    if getattr(comp, '_blade_first_t', None) is None:
+        comp._blade_first_t = _now
     _last = getattr(comp, '_blade_last_t', None)
     if _last is not None:
         _gap = _now - _last
         if _gap < 0.5:
             comp._blade_wall = getattr(comp, '_blade_wall', 0.0) + _gap
+        else:
+            # A gap this long is a pause or a hitch, so it is kept out of the
+            # per-frame average -- but the blade still advanced through it, so
+            # it is counted here and reported, because otherwise a sweep with
+            # one two-second stall looks shorter than it really was.
+            comp._blade_dropped = getattr(comp, '_blade_dropped', 0.0) + _gap
     comp._blade_last_t = _now
 
     comp.blade_travel += comp.blade_speed * float(dt)
@@ -1763,6 +1876,16 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
         finally:
             taichi_cut_utils._QUIET_CUT_LOGS = False
         _render_dt = time.perf_counter() - _render_t0
+        if _METER is not None:
+            # Splits the blade component of a cutting frame into the physics
+            # side (activating splits, breaking seam pairs) and the render side
+            # (re-deriving and re-uploading the surface). Section 6.3 blames
+            # the render path for the during-cut frame being about seven times
+            # the uncut one; these two numbers are what decides that.
+            _METER.tick_parts('cutting', {
+                'blade_advance_physics': _adv_dt,
+                'blade_render_rebuild': _render_dt,
+            })
         # [AdvTiming] per-frame timing print (commented out to reduce noise;
         # uncomment to profile the blade advance / render rebuild).
         # print(f"[AdvTiming] advance_blade={_adv_dt*1000:.1f}ms  "
@@ -1832,6 +1955,29 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
               f"Press B (with a new cut plane) to start another cut.")
         print(f"[Blade] Sweep took {_bf:,} frames and {_bw:.1f} s of wall "
               f"clock, {(_bw / _bf * 1000.0 if _bf else 0.0):.1f} ms per frame.")
+        _travel_start = getattr(comp, '_blade_travel_start', None)
+        _travel_end = float(getattr(comp, 'blade_travel', 0.0))
+        _first_t = getattr(comp, '_blade_first_t', None)
+        _elapsed = (time.perf_counter() - _first_t
+                    if _first_t is not None else None)
+        _nv, _nt = _active_counts(comp)
+        _bench.record_event(
+            'blade_sweep',
+            frames=int(_bf),
+            wall_s=float(_bw),
+            ms_per_frame=(_bw / _bf * 1000.0 if _bf else None),
+            wall_s_elapsed=_elapsed,
+            wall_s_dropped=float(getattr(comp, '_blade_dropped', 0.0)),
+            blade_speed=float(getattr(comp, 'blade_speed', 0.0)),
+            travel_start=_travel_start,
+            travel_end=_travel_end,
+            travel_units=(_travel_end - _travel_start
+                          if _travel_start is not None else None),
+            n_verts=_nv,
+            n_tets=_nt,
+        )
+        if _METER is not None:
+            _bench.mem_report('after sweep', comp.simulator)
 
         # Sanity-check the surface on the KNOWN-GOOD state, the instant cut 1
         # finishes (measurement only). If this reports NOT clean here, the probe

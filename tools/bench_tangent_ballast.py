@@ -68,6 +68,8 @@ def time_steps(verts, tets, fixed, ballast, steps, cg_iters, warmup=25):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--bench-json', dest='bench_json', default=None,
+                    metavar='PATH', help="Write this sweep's rows to PATH as JSON, with the commit and configuration that produced them, instead of leaving them in the terminal.")
     ap.add_argument('--nx', type=int, default=56)
     ap.add_argument('--steps', type=int, default=200)
     ap.add_argument('--cg_iters', type=int, default=20)
@@ -99,6 +101,19 @@ def main():
     print('\nbaseline %.3f ms   with dR/dF arithmetic %.3f ms'
           % (b, g))
     print('overhead %+.3f ms  (%+.1f%%)' % (g - b, 100.0 * (g - b) / b))
+    from tetcut import bench_utils as _bench
+    _bench.record_event(
+        'tangent_ballast',
+        thesis_claim='the +4.0 per cent per step quoted in Section 9.5',
+        baseline_median_ms=b, ballast_median_ms=g,
+        overhead_ms=g - b, overhead_pct=100.0 * (g - b) / b,
+        n_verts=int(len(verts)), n_tets=int(len(tets)),
+        nx=int(args.nx), ny=12, nz=12, nu=NU, young_modulus=E,
+        cg_iters=int(args.cg_iters), timed_steps=int(args.steps),
+        per_pass_median_ms={k: statistics.median(v)
+                            for k, v in results.items()})
+    if _bench.json_path():
+        _bench.flush()
     print()
     if abs(g - b) / b < 0.05:
         print('Under 5 per cent: mostly absorbed by the idle time the')

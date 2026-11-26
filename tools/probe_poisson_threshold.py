@@ -167,6 +167,8 @@ def run(nu, frames, push, quiet=False):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--bench-json', dest='bench_json', default=None,
+                    metavar='PATH', help="Write this sweep's rows to PATH as JSON, with the commit and configuration that produced them, instead of leaving them in the terminal.")
     ap.add_argument('--nu', type=float, default=None,
                     help='single ratio instead of the sweep')
     ap.add_argument('--nus', type=str, default=None,
@@ -235,9 +237,15 @@ def main():
           % ('nu', 'lambda/mu', 'min det(F)', 'inverted', 'alternation',
              'capped', 'substepd', 'extra/fr'))
     print('-' * 90)
+    _rows = []
     for nu in nus:
         ratio = 2.0 * nu / (1.0 - 2.0 * nu) if nu < 0.5 else float('inf')
         d, inv, alt, cap, sub, extra, fails = run(nu, args.frames, push)
+        _rows.append({'nu': nu, 'lambda_over_mu': ratio, 'min_det_F': d,
+                      'inverted': int(inv), 'reversing_frac': alt,
+                      'capped_frac': cap, 'substepped_frac': sub,
+                      'extra_substeps_per_frame': extra,
+                      'unrecovered': int(fails)})
         flag = ''
         # Order matters: a blown-up mesh reports LOW alternation, so the
         # determinant has to be checked before the oscillation metric is
@@ -253,6 +261,23 @@ def main():
         print('%8.3f %10.2f %12.4f %10d %12.1f%% %7.0f%% %8.0f%% %8.2f%s'
               % (nu, ratio, d, inv, 100.0 * alt, 100.0 * cap,
                  100.0 * sub, extra, flag), flush=True)
+
+    from tetcut import bench_utils as _bench
+    _bench.record_table(
+        'poisson_threshold',
+        ['nu', 'lambda_over_mu', 'min_det_F', 'inverted', 'reversing_frac',
+         'capped_frac', 'substepped_frac', 'extra_substeps_per_frame',
+         'unrecovered'],
+        _rows,
+        thesis_table='tab:nusweep',
+        frames=int(args.frames), push=float(push),
+        corotational_tangent=bool(args.corot), tangent_psd=bool(args.psd),
+        k_accel=K_ACCEL, a_max=A_MAX,
+        metric=('fraction of per-vertex velocity samples in the grabbed '
+                'region that reverse sign along the push axis between '
+                'consecutive steps'))
+    if _bench.json_path():
+        _bench.flush()
 
     print('\nalternation is the fraction of frames a grabbed vertex reverses')
     print('direction along the push axis. Near zero is a body that settles;')

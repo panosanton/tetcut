@@ -45,6 +45,10 @@ from pyGandalf.utilities.opengl_shader_lib import OpenGLShaderLib
 from pyGandalf.utilities.definitions import SHADERS_PATH
 from tetcut.assets import models_path, shaders_path
 from tetcut.meshing import build_tetrahedral
+# Module scope on purpose: the run log is touched at several points in main(),
+# the earliest right after the window is created, so a local import later in
+# the function would shadow it and fail with UnboundLocalError.
+from tetcut import bench_utils as _bench
 from pyGandalf.utilities.logger import logger
 
 from tetcut.render.simulation_system import (
@@ -430,6 +434,25 @@ def main():
                              '(computed from its bounding box). Use for '
                              'screenshots; the default camera is tuned for '
                              'interactive work.')
+    parser.add_argument('--bench-json', dest='bench_json', default=None,
+                        metavar='PATH',
+                        help='Write every measurement this run produces to '
+                             'PATH as JSON: per-phase frame times and the fps '
+                             'they imply, cut setup, the blade sweep, memory, '
+                             'the surface audit, plus the commit and '
+                             'parameters that produced them. Without it the '
+                             'numbers only reach the terminal, which is how '
+                             'several of them were previously misattributed. '
+                             'Pair it with --no-vsync for any fps figure.')
+    parser.add_argument('--no-vsync', dest='vsync', action='store_false',
+                        default=True,
+                        help='Disable vertical sync. REQUIRED for any frame '
+                             'rate that is going to be quoted: with vsync on '
+                             'the frame time is clamped to the monitor '
+                             'refresh interval, so the reading measures the '
+                             'display and not the simulation. Left on by '
+                             'default because it is the better interactive '
+                             'experience.')
     args = parser.parse_args()
 
     mesh_name    = args.mesh
@@ -448,7 +471,27 @@ def main():
     print(f"  blade_dir = [{blade_dir[0]:.3f}, {blade_dir[1]:.3f}, {blade_dir[2]:.3f}]")
     print("=" * 50)
 
-    Application().create(OpenGLWindow(f'Taichi FEM -- {mesh_name}', 1280, 720, True), OpenGLRenderer)
+    Application().create(
+        OpenGLWindow(f'Taichi FEM -- {mesh_name}', 1280, 720, args.vsync),
+        OpenGLRenderer)
+    # Record the display's refresh rate and the swap interval asked for, so
+    # the frame-time distribution in the log can be tested against the monitor
+    # instead of the reader having to take the flag's word for it.
+    try:
+        import glfw as _glfw
+        _mode = _glfw.get_video_mode(_glfw.get_primary_monitor())
+        _hz = getattr(_mode, 'refresh_rate', None)
+        if _hz is None and _mode is not None:
+            _hz = _mode[-1]
+        _bench.set_refresh_hz(_hz)
+        _bench.record_event('display', refresh_hz=_hz,
+                            vsync_requested=bool(args.vsync),
+                            swap_interval=1 if args.vsync else 0)
+        print(f'[Bench] display {_hz} Hz, vsync '
+              f'{"ON" if args.vsync else "OFF"}', flush=True)
+    except Exception as _e:                                   # noqa: BLE001
+        _bench.record_event('display', error=repr(_e),
+                            vsync_requested=bool(args.vsync))
 
     scene = Scene('FEM Cut Simulation')
 
@@ -481,6 +524,39 @@ def main():
     )
     print(f"  Vertices:   {len(tet_mesh.vertices):,}")
     print(f"  Tetrahedra: {len(tet_mesh.tetrahedra):,}")
+
+    # Run log: the mesh and the full configuration, so no figure from this
+    # session can later be detached from the mesh and build that produced it.
+    _bench.record_event('mesh', name=mesh_name, obj=f'{mesh_file}.obj',
+                        target_faces=target_faces,
+                        tet_scale=float(args.tet_scale),
+                        n_verts=int(len(tet_mesh.vertices)),
+                        n_tets=int(len(tet_mesh.tetrahedra)))
+    # Recorded as supplied, uncast: argparse has already typed these, and
+    # several of them default to None meaning "take the library default", so
+    # coercing here would both crash and hide which values were actually
+    # chosen on the command line. What the solver ends up realising is
+    # recorded separately, by the simulation system, once it exists.
+    _bench.record_params(
+        vsync=args.vsync,
+        profile_kernels=args.profile_kernels,
+        time_step=args.time_step,
+        cg_iters=args.cg_iters,
+        young_modulus_requested=args.young_modulus,
+        poisson_ratio_requested=args.poisson_ratio,
+        volumetric=args.volumetric,
+        corotational_tangent=args.corotational_tangent,
+        tangent_psd=args.tangent_psd,
+        island_reconnect=args.island_reconnect,
+        adaptive_substeps=args.adaptive_substeps,
+        v_max=args.v_max,
+        seed=args.seed,
+        auto_cut=args.auto_cut,
+        blade_speed=0.5,
+        sliver_vol_threshold=1e-5,
+        note=('a requested value of null means the library default was used; '
+              'see the realised_material event for what was simulated'),
+    )
 
     print("Extracting surface faces...")
     surface_indices = _extract_boundary_faces(tet_mesh.tetrahedra, tet_mesh.vertices)

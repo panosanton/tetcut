@@ -1130,6 +1130,15 @@ class FEMMethod(SimulationMethod):
                 return len(cnt), int((cnt == 1).sum()), int((cnt >= 3).sum())
 
             ne, nb, nnm = _stats(tri)
+            try:
+                from tetcut import bench_utils as _bench
+                _bench.record_event('surface_manifold', label=label,
+                                    drawn_tris=int(drawn.sum()),
+                                    outer=nO, wound=nW,
+                                    edges=ne, holes=nb, non_manifold=nnm,
+                                    keyed_on='vertex-number')
+            except Exception:                                 # noqa: BLE001
+                pass
             print(f"[SurfProbe:{label}] drawn {int(drawn.sum()):,} tris "
                   f"(outer={nO:,} wound={nW:,})", flush=True)
             print(f"[SurfProbe:{label}]  BY VERTEX-NUMBER: edges={ne:,} "

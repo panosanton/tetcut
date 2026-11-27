@@ -612,7 +612,7 @@ class FEMMethod(SimulationMethod):
     gravity        : list  = [0,0,0]
     v_max          : float = 10.0   velocity cap (m/s)
     time_step      : float = 0.01   integration timestep (larger than spring-mass is fine)
-    cg_iters       : int   = 50     max CG iterations per step
+    cg_iters       : int   = 20     max CG iterations per step
     cg_eps         : float = 1e-6   CG convergence tolerance
     stiffness             : float = 200.0  spring stiffness for cutting springs (N/m)
     opening_speed         : float = 1.0    velocity (m/s) given to seam vertices on break
@@ -638,7 +638,7 @@ class FEMMethod(SimulationMethod):
     def __init__(self, **overrides):
         self._simulator          = None
         self._params             = {}
-        self._init_overrides     = overrides  # e.g. FEMMethod(cg_iters=50)
+        self._init_overrides     = overrides  # e.g. FEMMethod(cg_iters=25)
         self._n_orig_val         = None
         self._n_split            = None
         self._current_tets       = None

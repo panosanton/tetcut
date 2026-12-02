@@ -76,12 +76,30 @@ from pathlib import Path
 # and without the flag we supply the project's run-log directory. This has
 # to happen before tetcut is imported, because bench_utils reads the flag
 # straight out of argv at import time.
-DEFAULT_LOG = str(Path(__file__).resolve().parents[2]
-                  / 'thesis-report' / 'runs' / 'dispatch_delivered.json')
+_RUNS = Path(__file__).resolve().parents[2] / 'thesis-report' / 'runs'
+DEFAULT_LOG = str(_RUNS / 'dispatch_delivered.json')
+
+# --kernel-profile is a MODE, not a phase, for two reasons. Taichi's
+# kernel_profiler is set at ti.init, which happens when tetcut is
+# imported, so it cannot be on for one phase and off for another in the
+# same process. And it roughly halves fps (dba9bd9: 29 to 15 on the FEM
+# bunny), so every wall-clock figure a profiled run produces is inflated.
+# Writing those into the same log as the clean figures is the
+# two-builds-one-number hazard this project has already been bitten by,
+# so a profiled run gets its own file and never touches the other one.
+KERNEL_PROFILE = '--kernel-profile' in sys.argv
+if KERNEL_PROFILE:
+    DEFAULT_LOG = str(_RUNS / 'kernel_profile.json')
+    if '--profile-kernels' not in sys.argv:
+        # Must precede the tetcut import: ti.init reads it from argv.
+        sys.argv += ['--profile-kernels']
 if '--no-log' not in sys.argv and '--bench-json' not in sys.argv:
     sys.argv += ['--bench-json', DEFAULT_LOG]
 
 import argparse                                              # noqa: E402
+import contextlib                                            # noqa: E402
+import io as _io                                             # noqa: E402
+import re                                                    # noqa: E402
 import time                                                  # noqa: E402
 
 import numpy as np                                           # noqa: E402
@@ -469,6 +487,216 @@ def probe_mesh(name, args):
             'calls_per_step': total, 'summary': summary, 'repeats': reps}
 
 
+
+# Taichi prints its profile as a fixed-width table. The shape, from
+# taichi/profiler/kernel_profiler.py, is
+#
+#   [ 11.52%   0.123 s   1000x |     0.101      0.123      0.456 ms] name
+#
+# i.e. share, total seconds, call count, then min / avg / max in ms, then
+# the kernel's mangled name. Parsed tolerantly, and the raw text is kept
+# either way: a parse bug must not be able to lose this measurement for a
+# second time.
+PROF_ROW = re.compile(
+    r'\[\s*([\d.]+)\s*%\s+([\d.]+)\s*s\s+(\d+)x\s*\|'
+    r'\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*ms\]\s*(\S+)')
+
+
+def parse_profile(text):
+    """Rows from Taichi's printed table, best effort."""
+    rows = []
+    for m in PROF_ROW.finditer(text):
+        rows.append([m.group(7),              # kernel
+                     int(m.group(3)),         # calls
+                     float(m.group(2)) * 1e3,  # total ms
+                     float(m.group(5)),       # avg ms
+                     float(m.group(4)),       # min ms
+                     float(m.group(6)),       # max ms
+                     float(m.group(1))])      # per cent of device time
+    return rows
+
+
+def kernel_profile(method, sim, dt, name, args):
+    """Device time per step, and where inside a step it goes.
+
+    The headline figure comes from get_kernel_profiler_total_time(), which
+    is a single number and involves no kernel names, so nothing about
+    Taichi's name mangling can break it. The per-kernel split is parsed
+    from the printed table and the printed table is stored verbatim.
+    """
+    damping = float(method._params.get('damping', 1.0))
+    v_max = float(method._params.get('v_max', 10.0))
+    iters = int(method._params.get('cg_iters', 20))
+    steps = args.profile_steps
+
+    # Warm the JIT and then start from a clean slate, or the figures carry
+    # compilation and the warmup's own launches.
+    for _ in range(args.warmup):
+        sim.step(dt, damping=damping, v_max=v_max, cg_iters=iters)
+    ti.sync()
+    ti.profiler.clear_kernel_profiler_info()
+
+    t0 = time.perf_counter()
+    for _ in range(steps):
+        sim.step(dt, damping=damping, v_max=v_max, cg_iters=iters)
+    ti.sync()
+    wall_ms = (time.perf_counter() - t0) * 1e3 / steps
+
+    device_total_s = float(ti.profiler.get_kernel_profiler_total_time())
+    device_ms = device_total_s * 1e3 / steps
+
+    # Capture rather than print. Taichi's profiler print is Python-side,
+    # so redirecting sys.stdout catches it; if a future version prints
+    # from C++ the text comes back empty and the total above still stands,
+    # which is why the total is the primary figure and not the table.
+    buf = _io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            ti.profiler.print_kernel_profiler_info()
+    except Exception as exc:                            # pragma: no cover
+        buf.write('[capture failed: %s]' % exc)
+    text = buf.getvalue()
+    rows = parse_profile(text)
+
+    # Corroboration only. Taichi mangles the names of kernels defined as
+    # methods on a data-oriented class, so most of these are expected to
+    # miss; the ones that resolve are a cross-check on the parsed table.
+    named = {}
+    for k in KERNELS:
+        try:
+            q = ti.profiler.query_kernel_profiler_info(k)
+            if q is not None and getattr(q, 'counter', 0):
+                named[k] = {'calls': int(q.counter),
+                            'avg_ms': float(q.avg),
+                            'min_ms': float(q.min),
+                            'max_ms': float(q.max)}
+        except Exception:
+            pass
+
+    share = 100.0 * device_ms / wall_ms if wall_ms else 0.0
+    bench.record_event(
+        'kernel_profile', mesh=name, steps=steps, cg_iters=iters,
+        wall_ms_per_step=wall_ms, device_ms_per_step=device_ms,
+        device_share_of_step_pct=share,
+        device_total_s=device_total_s,
+        parsed_rows=len(rows), named_resolved=sorted(named),
+        profiler_text=text)
+    if rows:
+        bench.record_table(
+            'kernel_profile_rows',
+            ['kernel', 'calls', 'total_ms', 'avg_ms', 'min_ms', 'max_ms',
+             'pct_of_device_time'],
+            rows, mesh=name, steps=steps, cg_iters=iters)
+    if named:
+        bench.record_event('kernel_profile_named', mesh=name, **named)
+
+    print('  PROFILED %d steps at cg_iters=%d' % (steps, iters))
+    print('    wall       %8.3f ms/step  (INFLATED: the profiler roughly'
+          % wall_ms)
+    print('                                  halves fps, so do not quote'
+          ' this)')
+    print('    device     %8.3f ms/step' % device_ms)
+    print('    device is  %8.1f %% of a profiled step' % share)
+    print('    kernels parsed from the table: %d' % len(rows))
+    for r in rows[:12]:
+        print('      %-44s %6.2f %%  %8.3f ms total  %5dx'
+              % (r[0][:44], r[6], r[2], r[1]))
+    if not rows:
+        print('      table not parsed; the verbatim text is in the log')
+    print()
+    return {'mesh': name, 'wall_ms_per_step': wall_ms,
+            'device_ms_per_step': device_ms,
+            'device_share_of_step_pct': share, 'rows': rows}
+
+
+def profile_mesh(name, args):
+    """Build one mesh and profile it. No timed phase runs in this mode."""
+    print('=' * 78)
+    print('%s   [KERNEL PROFILE MODE]' % name)
+    print('=' * 78)
+    t0 = time.perf_counter()
+    tet_mesh = build_tetrahedral(
+        '%s_tet' % name,
+        models_path() / ('%s.obj' % name),
+        target_faces=MESH_CONFIG.get(name),
+        tet_scale=1.0,
+    )
+    n_v, n_t = len(tet_mesh.vertices), len(tet_mesh.tetrahedra)
+    print('  tetrahedralisation %.2f s -> %s verts, %s tets'
+          % (time.perf_counter() - t0, format(n_v, ','), format(n_t, ',')))
+    bench.record_event('mesh', mesh=name, n_verts=n_v, n_tets=n_t,
+                       mode='kernel_profile')
+    method = FEMMethod(cg_iters=args.cg_iters, sliver_vol_threshold=1e-5,
+                       progressive_cut=True)
+    method.initialize(tet_mesh, SIM_PARAMS)
+    out = kernel_profile(method, method._simulator, method.time_step,
+                         name, args)
+    out.update(n_verts=n_v, n_tets=n_t)
+    return out
+
+
+def run_kernel_profile(args):
+    """--kernel-profile mode: device time, and nothing else.
+
+    Answers the two questions ch6 currently has to bound rather than
+    state. How much of a step is device work, and does device work scale
+    with element count? The second needs both meshes, so a one-mesh run
+    answers half of it.
+    """
+    print('Kernel profile on the delivered solver.')
+    print('Taichi kernel_profiler is ON, which roughly halves fps, so the')
+    print('wall-clock figures this prints are INFLATED and are reported')
+    print('only to put the device figure in proportion. The device time')
+    print('itself is what this mode is for.')
+    print()
+    if len(args.meshes) < 2:
+        print('NOTE: one mesh answers where device time goes but not')
+        print('whether it scales with element count. Two meshes answer')
+        print('both.')
+        print()
+    bench.record_params(mode='kernel_profile', meshes=list(args.meshes),
+                        cg_iters=args.cg_iters,
+                        profile_steps=args.profile_steps,
+                        warmup=args.warmup, **SIM_PARAMS)
+
+    results = []
+    for name in args.meshes:
+        try:
+            results.append(profile_mesh(name, args))
+        except Exception as exc:
+            print('  FAILED on %s: %s' % (name, exc))
+            bench.record_event('kernel_profile_failed', mesh=name,
+                               error=str(exc))
+        bench.flush()
+
+    if len(results) >= 2:
+        lo, hi = results[0], results[-1]
+        tets = hi['n_tets'] / lo['n_tets'] if lo['n_tets'] else 0.0
+        d_lo = lo['device_ms_per_step']
+        d_hi = hi['device_ms_per_step']
+        ratio = d_hi / d_lo if d_lo else 0.0
+        print('=' * 78)
+        print('Does device work scale with element count?')
+        print('  %-20s %8.3f ms of device work a step' % (lo['mesh'], d_lo))
+        print('  %-20s %8.3f ms of device work a step' % (hi['mesh'], d_hi))
+        print('  %.2fx the device work for %.2fx the elements' % (ratio, tets))
+        print()
+        print('  ch6 bounds device work at two fifths of a step ON THE')
+        print('  ASSUMPTION that it is proportional to element count. A')
+        print('  ratio near %.2f supports that premise; a ratio near 1' % tets)
+        print('  refutes it and the bound with it.')
+        bench.record_event('device_scaling',
+                           small_mesh=lo['mesh'], large_mesh=hi['mesh'],
+                           device_ms_small=d_lo, device_ms_large=d_hi,
+                           device_work_ratio=ratio, element_count_ratio=tets,
+                           proportional_would_give=tets)
+
+    bench.flush()
+    if bench.json_path():
+        print()
+        print('Run log written: %s' % bench.json_path())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--meshes', nargs='+',
@@ -491,7 +719,23 @@ def main():
                    help='run log path; one is chosen for you if omitted')
     p.add_argument('--no-log', action='store_true',
                    help='do not write a run log (not recommended)')
+    p.add_argument('--kernel-profile', dest='kernel_profile',
+                   action='store_true',
+                   help='measure DEVICE time per kernel instead of the '
+                        'timed phases. Enables Taichi kernel_profiler, '
+                        'which roughly halves fps, so this mode writes to '
+                        'runs/kernel_profile.json and never to the '
+                        'dispatch log')
+    p.add_argument('--profile-kernels', dest='_profile_kernels',
+                   action='store_true',
+                   help=argparse.SUPPRESS)
+    p.add_argument('--profile_steps', type=int, default=300,
+                   help='steps to profile per mesh in --kernel-profile mode')
     args = p.parse_args()
+
+    if args.kernel_profile:
+        run_kernel_profile(args)
+        return
 
     per_mesh = args.repeats * (len(args.iters_sweep) * args.steps
                                + args.drain_steps) + args.warmup

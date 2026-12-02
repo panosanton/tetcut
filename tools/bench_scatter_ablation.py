@@ -3,8 +3,11 @@
 `probe_dispatch.py --kernel-profile` measured where device time goes and
 answered it at the granularity of a kernel launch: the one loop over
 tetrahedra inside `_cg_iter` is 29 per cent of device time on the liver
-and 55 per cent on the bunny, and it is the only task in the solver whose
-cost depends on element count at all. That is a fact about a launch.
+and 55 per cent on the bunny, and the only one of that kernel's twelve
+tasks whose cost depends on element count. (Not the only one in the
+solver: `_matmul` and `_get_force` hold the same loop and scale the same
+way, which corroborates the identification rather than spoiling it, since
+`_matmul` inlines the same ti.func.) That is a fact about a launch.
 
 It is NOT a fact about the atomic adds inside the launch, and the two
 have been conflated in this project before. The loop does four things:

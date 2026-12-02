@@ -61,6 +61,7 @@ are removed before any timed phase.
     python tools/probe_dispatch.py
     python tools/probe_dispatch.py --repeats 3
     python tools/probe_dispatch.py --meshes liver-smooth _bunny_jacobson
+    python tools/probe_dispatch.py --kernel-profile --repeats 3
 
 Roughly four to six minutes for two meshes at five repeats. Progress is
 printed per repeat and every repeat is written to the run log as it
@@ -516,8 +517,12 @@ def parse_profile(text):
     return rows
 
 
-def kernel_profile(method, sim, dt, name, args):
+def kernel_profile(method, sim, dt, name, args, rep=1):
     """Device time per step, and where inside a step it goes.
+
+    One call is one repeat. The caller runs several on the same built
+    mesh, because what varies between repeats is the machine and not the
+    mesh.
 
     The headline figure comes from get_kernel_profiler_total_time(), which
     is a single number and involves no kernel names, so nothing about
@@ -575,7 +580,8 @@ def kernel_profile(method, sim, dt, name, args):
 
     share = 100.0 * device_ms / wall_ms if wall_ms else 0.0
     bench.record_event(
-        'kernel_profile', mesh=name, steps=steps, cg_iters=iters,
+        'kernel_profile', mesh=name, rep=rep, repeats=args.repeats,
+        steps=steps, cg_iters=iters,
         wall_ms_per_step=wall_ms, device_ms_per_step=device_ms,
         device_share_of_step_pct=share,
         device_total_s=device_total_s,
@@ -586,11 +592,13 @@ def kernel_profile(method, sim, dt, name, args):
             'kernel_profile_rows',
             ['kernel', 'calls', 'total_ms', 'avg_ms', 'min_ms', 'max_ms',
              'pct_of_device_time'],
-            rows, mesh=name, steps=steps, cg_iters=iters)
+            rows, mesh=name, rep=rep, steps=steps, cg_iters=iters)
     if named:
-        bench.record_event('kernel_profile_named', mesh=name, **named)
+        bench.record_event('kernel_profile_named', mesh=name, rep=rep,
+                           **named)
 
-    print('  PROFILED %d steps at cg_iters=%d' % (steps, iters))
+    print('  PROFILED %d steps at cg_iters=%d   [repeat %d of %d]'
+          % (steps, iters, rep, args.repeats))
     print('    wall       %8.3f ms/step  (INFLATED: the profiler roughly'
           % wall_ms)
     print('                                  halves fps, so do not quote'
@@ -604,13 +612,75 @@ def kernel_profile(method, sim, dt, name, args):
     if not rows:
         print('      table not parsed; the verbatim text is in the log')
     print()
-    return {'mesh': name, 'wall_ms_per_step': wall_ms,
+    return {'mesh': name, 'rep': rep, 'wall_ms_per_step': wall_ms,
             'device_ms_per_step': device_ms,
-            'device_share_of_step_pct': share, 'rows': rows}
+            'device_share_of_step_pct': share, 'rows': rows,
+            'device_total_s': device_total_s}
+
+
+def summarise_profile(name, reps):
+    """Median and range over the repeats, overall and per kernel.
+
+    Per-kernel rows are keyed by Taichi's mangled kernel name and carry
+    the number of repeats each one appeared in, so a kernel missing from
+    one table shows up as a smaller n rather than being averaged in as a
+    zero. Sorted by median share of device time.
+    """
+    dev = stats([r['device_ms_per_step'] for r in reps])
+    wall = stats([r['wall_ms_per_step'] for r in reps])
+    shr = stats([r['device_share_of_step_pct'] for r in reps])
+
+    acc = {}
+    for r in reps:
+        for row in r['rows']:
+            d = acc.setdefault(row[0], {'pct': [], 'total': [],
+                                        'calls': set()})
+            d['pct'].append(row[6])
+            d['total'].append(row[2])
+            d['calls'].add(row[1])
+    table = []
+    for k, d in acc.items():
+        sp, st = stats(d['pct']), stats(d['total'])
+        table.append([k, min(d['calls']), max(d['calls']), len(d['pct']),
+                      sp['median'], sp['min'], sp['max'],
+                      st['median'], st['min'], st['max']])
+    table.sort(key=lambda row: -row[4])
+
+    bench.record_event('kernel_profile_summary', mesh=name,
+                       repeats=len(reps),
+                       device_ms_per_step=dev, wall_ms_per_step=wall,
+                       device_share_of_step_pct=shr)
+    if table:
+        bench.record_table(
+            'kernel_profile_summary_rows',
+            ['kernel', 'calls_min', 'calls_max', 'repeats_seen',
+             'pct_median', 'pct_min', 'pct_max',
+             'total_ms_median', 'total_ms_min', 'total_ms_max'],
+            table, mesh=name, repeats=len(reps))
+
+    print('  OVER %d REPEATS, median [min, max] and spread:' % len(reps))
+    print('    device ms/step     %s' % fmt(dev, 3))
+    print('    wall ms/step       %s   (INFLATED by the profiler)'
+          % fmt(wall, 3))
+    print('    device %% of step   %s' % fmt(shr, 1))
+    if table:
+        print('    per kernel, median share [min, max], seen in n repeats:')
+        for row in table[:12]:
+            print('      %-40s %6.2f [%6.2f, %6.2f] %%  n=%d  %5dx'
+                  % (row[0][:40], row[4], row[5], row[6], row[3], row[2]))
+    print()
+    return {'mesh': name, 'repeats': len(reps),
+            'device_ms_per_step': dev['median'], 'device_stats': dev,
+            'wall_stats': wall, 'share_stats': shr, 'kernels': table}
 
 
 def profile_mesh(name, args):
-    """Build one mesh and profile it. No timed phase runs in this mode."""
+    """Build one mesh once and profile it args.repeats times.
+
+    No timed phase runs in this mode. The mesh is built once because
+    tetrahedralisation is not what is being measured and rebuilding it
+    would change nothing about the device.
+    """
     print('=' * 78)
     print('%s   [KERNEL PROFILE MODE]' % name)
     print('=' * 78)
@@ -629,8 +699,12 @@ def profile_mesh(name, args):
     method = FEMMethod(cg_iters=args.cg_iters, sliver_vol_threshold=1e-5,
                        progressive_cut=True)
     method.initialize(tet_mesh, SIM_PARAMS)
-    out = kernel_profile(method, method._simulator, method.time_step,
-                         name, args)
+    reps = []
+    for r in range(1, args.repeats + 1):
+        reps.append(kernel_profile(method, method._simulator,
+                                   method.time_step, name, args, rep=r))
+        bench.flush()
+    out = summarise_profile(name, reps)
     out.update(n_verts=n_v, n_tets=n_t)
     return out
 
@@ -648,6 +722,11 @@ def run_kernel_profile(args):
     print('wall-clock figures this prints are INFLATED and are reported')
     print('only to put the device figure in proportion. The device time')
     print('itself is what this mode is for.')
+    print('%d meshes x %d repeats x %d profiled steps = %s steps, plus '
+          'tetrahedralisation and JIT.'
+          % (len(args.meshes), args.repeats, args.profile_steps,
+             format(len(args.meshes) * args.repeats * args.profile_steps,
+                    ',')))
     print()
     if len(args.meshes) < 2:
         print('NOTE: one mesh answers where device time goes but not')
@@ -655,7 +734,7 @@ def run_kernel_profile(args):
         print('both.')
         print()
     bench.record_params(mode='kernel_profile', meshes=list(args.meshes),
-                        cg_iters=args.cg_iters,
+                        repeats=args.repeats, cg_iters=args.cg_iters,
                         profile_steps=args.profile_steps,
                         warmup=args.warmup, **SIM_PARAMS)
 
@@ -672,24 +751,37 @@ def run_kernel_profile(args):
     if len(results) >= 2:
         lo, hi = results[0], results[-1]
         tets = hi['n_tets'] / lo['n_tets'] if lo['n_tets'] else 0.0
-        d_lo = lo['device_ms_per_step']
-        d_hi = hi['device_ms_per_step']
+        a, b = lo['device_stats'], hi['device_stats']
+        d_lo, d_hi = a['median'], b['median']
         ratio = d_hi / d_lo if d_lo else 0.0
+        # The widest ratio the repeats admit, which is what decides
+        # whether a departure from proportionality survives the noise.
+        r_hi = b['max'] / a['min'] if a['min'] else 0.0
+        r_lo = b['min'] / a['max'] if a['max'] else 0.0
         print('=' * 78)
         print('Does device work scale with element count?')
-        print('  %-20s %8.3f ms of device work a step' % (lo['mesh'], d_lo))
-        print('  %-20s %8.3f ms of device work a step' % (hi['mesh'], d_hi))
-        print('  %.2fx the device work for %.2fx the elements' % (ratio, tets))
+        print('  %-20s %s ms of device work a step'
+              % (lo['mesh'], fmt(a, 3)))
+        print('  %-20s %s ms of device work a step'
+              % (hi['mesh'], fmt(b, 3)))
+        print('  %.2fx the device work for %.2fx the elements, and no '
+              'repeat pairing' % (ratio, tets))
+        print('  gives more than %.2fx or less than %.2fx.' % (r_hi, r_lo))
         print()
-        print('  ch6 bounds device work at two fifths of a step ON THE')
-        print('  ASSUMPTION that it is proportional to element count. A')
-        print('  ratio near %.2f supports that premise; a ratio near 1' % tets)
-        print('  refutes it and the bound with it.')
+        print('  Proportional device work would give %.2fx. A ratio near 1'
+              % tets)
+        print('  instead means most device time does not depend on element')
+        print('  count, which is what per-launch cost looks like.')
         bench.record_event('device_scaling',
                            small_mesh=lo['mesh'], large_mesh=hi['mesh'],
                            device_ms_small=d_lo, device_ms_large=d_hi,
-                           device_work_ratio=ratio, element_count_ratio=tets,
-                           proportional_would_give=tets)
+                           device_ms_small_stats=a, device_ms_large_stats=b,
+                           device_work_ratio=ratio,
+                           device_work_ratio_max=r_hi,
+                           device_work_ratio_min=r_lo,
+                           element_count_ratio=tets,
+                           proportional_would_give=tets,
+                           repeats=min(a['n'], b['n']))
 
     bench.flush()
     if bench.json_path():
@@ -703,8 +795,9 @@ def main():
                    default=['liver-smooth', '_bunny_jacobson'],
                    help='meshes to probe, smallest first')
     p.add_argument('--repeats', type=int, default=5,
-                   help='full measurements per mesh; the range comes from '
-                        'these, so fewer than three is not worth reporting')
+                   help='full measurements per mesh, in either mode; the '
+                        'range comes from these, so fewer than three is '
+                        'not worth reporting')
     p.add_argument('--cg_iters', type=int, default=25,
                    help='the BENCHMARK cap and the SOFA parity value; the '
                         'delivered interactive default is 20')

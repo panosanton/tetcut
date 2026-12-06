@@ -44,6 +44,61 @@ package. Both editable:
 Press `B` to start the blade, `Ctrl+Left-click` to inspect a face, `Z` for
 wireframe, `H` for flat shading. See `examples/fem_cut.py --help` for the rest.
 
+## Testing
+
+A verification suite answers the question none of the timing measurements
+touch: not "does it blow up" but "does it compute elasticity correctly". A
+simulation can be perfectly stable and consistently wrong.
+
+Run it from the repository root, so `pyGandalf` resolves to the checkout you
+installed rather than to wherever else an editable install points:
+
+    python -m pytest tests -q                      # everything, ~3 minutes
+    python -m pytest tests/test_patch_test.py -v   # one file
+    python -m pytest tests -q -k "not cantilever"  # skip the slow one
+
+It drives the solver directly: no window, no ECS, no rendering, so it runs
+headless. `tests/README.md` says what each file establishes, which tolerances
+are relative to what, and which tests assert a known defect on purpose.
+
+For the measured tables rather than pass or fail, `python tools/verify_fem.py`.
+
+### Porting to another platform or GPU backend
+
+The suite is the right instrument for a port, with three caveats that are
+properties of the backend rather than bugs in your changes.
+
+**The profiler is CPU and CUDA only.** Taichi's `kernel_profiler` does not
+cover Metal, Vulkan or OpenGL. So `--profile-kernels`, the `K` and `L` keys,
+and `tools/bench_scatter_ablation.py` (which refuses to run with the profiler
+off, by design) produce nothing off CUDA. The device-time and scatter-ablation
+figures quoted in the write-up cannot be reproduced without it.
+
+**Tolerances were tuned against CUDA in float32.** Every bound in the suite is
+a fraction of the largest nodal force the same mesh produces under a 1 per cent
+stretch, which makes them mesh-independent but not backend-independent.
+`test_gpu_volumetric_matches_the_numpy_reference` compares the GPU kernel with
+a float64 NumPy twin, and a different backend's rounding can miss a bound for
+reasons that are not defects. Widening one with a recorded reason is a result;
+widening it silently is not.
+
+**Atomic float add is where the performance characteristics live.** The hot
+loop accumulates per-element forces into shared vertices with atomic adds, and
+on CUDA that is one fire-and-forget instruction, which is why the write-up
+measures atomicity as costing nothing. Backends without native float atomics
+emulate them, so the same loop can be the bottleneck there. A different
+profile is expected, not a regression.
+
+**Backend selection happens at import.** `src/tetcut/__init__.py` calls
+`ti.init(arch=ti.gpu, ...)` before any caller's argparse can run, and `ti.gpu`
+resolves CUDA, then Vulkan, then Metal, so what you get depends on what is
+installed. To pin a backend, either edit that call or extend the `sys.argv`
+sniff already used two lines above it for `--profile-kernels`.
+
+The renderer itself needs nothing: pyGandalf asks for an OpenGL 4.1 core
+context and sets `OPENGL_FORWARD_COMPAT` on Darwin, and every shader here is
+`#version 330 core` or `410 core`, all within macOS's 4.1 ceiling.
+
 ## Relationship to pyGandalf
 
 `tetcut` uses only pyGandalf's public extension points: it registers its own

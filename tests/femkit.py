@@ -18,8 +18,8 @@ Three groups of things live here:
    It mirrors `_FEMSimulator._get_force` term for term, including the
    `abs(det)` convention for rest volume.
 
-IMPORTANT, and the reason several tests look the way they do: by default the
-implemented material model is
+IMPORTANT, and the reason several tests look the way they do: with no flag
+passed to `make_sim` below, the material model built here is
 
     P = 2 * mu * (F - R)
 
@@ -29,9 +29,12 @@ EFFECTIVE constants are
     nu_eff = 0                 (regardless of the poisson_ratio argument)
     E_eff  = 2 * mu = E / (1 + nu)
 
-The volumetric term now exists behind `volumetric=True`, which realises the
-requested (E, nu); it is off by default because every earlier result was
-measured without it and because linear tetrahedra lock as nu approaches 0.5.
+The volumetric term exists behind `volumetric=True`, which realises the
+requested (E, nu), and **the production default enables it**. It is off by
+default in THIS HARNESS only, because the project's earlier results were
+measured without it and several tests document that operator specifically.
+Linear tetrahedra also lock as nu approaches 0.5, which is a cost of the term
+rather than a reason it is disabled; `test_cantilever.py` measures it.
 Either way, any comparison against an analytical elasticity solution must use
 the effective constants, not the nominal arguments. See `effective_constants`,
 and `_FEMSimulator.effective_constants()` for the same thing from a live
@@ -51,10 +54,12 @@ def effective_constants(young_modulus: float, poisson_ratio: float,
     """
     The constants the implemented model actually realises.
 
-    Returns (mu, E_eff, nu_eff). With the volumetric (lambda) term absent --
-    the default, matching `_FEMSimulator(volumetric=False)` -- small-strain
-    behaviour is that of an isotropic solid with nu = 0 and Young's modulus
-    2*mu. With it enabled the requested constants are realised.
+    Returns (mu, E_eff, nu_eff). With the volumetric (lambda) term absent,
+    which is this function's default and matches
+    `_FEMSimulator(volumetric=False)` rather than that class's own default of
+    True, small-strain behaviour is that of an isotropic solid with nu = 0 and
+    Young's modulus 2*mu. With it enabled the requested constants are
+    realised.
     """
     mu = young_modulus / (2.0 * (1.0 + poisson_ratio))
     if not volumetric:

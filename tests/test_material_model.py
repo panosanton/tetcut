@@ -13,9 +13,14 @@ the lambda = 0 case. Converting back:
     nu_eff = 0                             for every value of poisson_ratio
     E_eff  = 2 mu = E / (1 + nu)
 
-That is still the DEFAULT, and the first group of tests here pins it, because
-every performance and degeneracy measurement in the thesis was taken that way
-and must stay reproducible.
+That is what `femkit.make_sim` builds when no flag is passed, and the first
+group of tests here pins it, because the project's EARLIER measurements were
+taken that way and must stay reproducible.
+
+It is not the production default. `_FEMSimulator` takes `volumetric=True`,
+`FEMMethod` documents the same, `examples/fem_cut.py` enables it, and the
+delivered benchmark run records `volumetric=True`. Only this harness defaults
+it off, so that each test can pass the flag it is about.
 
 The volumetric term now exists behind `volumetric=True`, and the second group
 checks it: that the requested (E, nu) are realised, that a real Poisson effect
@@ -37,14 +42,20 @@ import femkit as fk
 NX = NY = NZ = 3
 
 
-def test_volumetric_term_is_off_by_default():
+def test_the_harness_default_is_the_lambda_zero_material():
     """
-    The default must stay lambda = 0, because every performance and degeneracy
-    measurement in the thesis was taken that way.
+    `femkit.make_sim` with no flag must keep building the lambda = 0 material,
+    because the project's earlier measurements were taken that way and the
+    tests documenting the rest-shape operator depend on it.
+
+    This pins the HARNESS default, not the product's. `_FEMSimulator` itself
+    takes volumetric=True; see `femkit.make_sim`'s docstring for why the two
+    differ on purpose.
     """
     sim = fk.make_sim(*fk.single_tet(), young_modulus=1.0e5, poisson_ratio=0.3)
     assert sim._la > 0.0, 'the Lame lambda should still be computed'
-    assert sim._la_eff == 0.0, 'the volumetric term must default to off'
+    assert sim._la_eff == 0.0, ('make_sim with no flag must build the '
+                                'lambda = 0 material')
     eff = sim.effective_constants()
     assert eff['volumetric'] is False
     assert eff['poisson_ratio'] == 0.0

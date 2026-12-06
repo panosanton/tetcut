@@ -175,19 +175,20 @@ def _solve_at(nx, ny, nz, nu, volumetric):
 
 def test_volumetric_term_is_inert_at_zero_poisson_ratio():
     """
-    Consistency check on the new volumetric term: at nu = 0 the Lame lambda is
-    zero, so `volumetric=True` must reproduce the default path exactly, not
+    Consistency check on the volumetric term: at nu = 0 the Lame lambda is
+    zero, so `volumetric=True` must reproduce the lambda = 0 path exactly, not
     merely closely. Compared at equal realised modulus.
     """
     on, _r1 = _solve_at(20, 2, 2, 0.0, True)
     off, _r2 = _solve_at(20, 2, 2, 0.3, False)
     assert abs(on - off) < 1.0e-3 * off, (
-        'volumetric=True at nu=0 gave %.6f, default path gave %.6f' % (on, off))
+        'volumetric=True at nu=0 gave %.6f, lambda = 0 path gave %.6f'
+        % (on, off))
 
 
 def test_volumetric_locking():
     """
-    Why the volumetric term stays off by default, measured rather than assumed.
+    What enabling the volumetric term costs in accuracy, measured rather than assumed.
 
     Linear tetrahedra cannot represent a near-isochoric deformation: the
     constant-strain field inside an element leaves too few ways to deform at

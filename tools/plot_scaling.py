@@ -12,8 +12,8 @@ scaling story. Colours follow the data-viz categorical order (blue / orange /
 aqua) so the three fps series stay colourblind-distinct.
 
 Usage:
-    python My_tests/plot_scaling.py                 # reads scaling.json at repo root
-    python My_tests/plot_scaling.py --json foo.json --out-dir figs
+    python tools/plot_scaling.py                 # reads scaling.json at repo root
+    python tools/plot_scaling.py --json foo.json --out-dir figs
 """
 
 import argparse

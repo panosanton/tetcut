@@ -5,7 +5,7 @@ Runs N headless spring-mass simulations with randomised cut parameters
 and saves each trajectory as a compressed .npz file.
 
 Usage:
-    python My_tests/generate_dataset.py --n_runs 3000 --out dataset/ --seed 42
+    python tools/generate_dataset.py --n_runs 3000 --out dataset/ --seed 42
 
 Each run produces one file: dataset/run_XXXXXX.npz
 A metadata.json is written once at the end.
@@ -66,7 +66,8 @@ from tetcut.headless import HeadlessSim
 
 
 # ---------------------------------------------------------------------------
-# Simulation parameters -- mirror test_random_cut.py exactly
+# Simulation parameters -- the spring-mass demo settings carried over from
+# the pyGandalf fork, which is where that demo still lives
 # ---------------------------------------------------------------------------
 SIM_PARAMS = dict(
     stiffness           = 200.0,
@@ -88,7 +89,7 @@ DEPTH_RANGE   = 0.7   # max cut plane offset from mesh centre
 
 
 # ---------------------------------------------------------------------------
-# Random cut plane (same logic as test_random_cut.py)
+# Random cut plane (the spring-mass demo logic, carried over)
 # ---------------------------------------------------------------------------
 def _random_cut_plane(rng: np.random.Generator, depth_range: float = DEPTH_RANGE):
     normal = rng.standard_normal(3).astype(np.float32)

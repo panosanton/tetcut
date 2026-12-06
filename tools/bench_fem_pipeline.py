@@ -4,7 +4,7 @@ Headless FEM benchmark -- the numbers that go in the thesis Results slides.
 No window, no rendering, no ECS: this measures the physics only, which is what
 makes it comparable to the SOFA C++ numbers (runSofa -g batch, which also
 renders nothing). The interactive figure with rendering included comes from
-`test_fem_cut.py --bench --no-vsync` instead.
+`examples/fem_cut.py --bench --no-vsync` instead.
 
 Reported per phase:
   uncut     -- steady-state FEM step cost on the intact mesh
@@ -22,8 +22,8 @@ Two timing methodologies are printed for every phase:
                to put next to them in the comparison table.
 
 Usage:
-    python My_tests/bench_fem_pipeline.py --mesh _bunny_jacobson
-    python My_tests/bench_fem_pipeline.py --mesh _bunny_jacobson --steps 200 --json out.json
+    python tools/bench_fem_pipeline.py --mesh _bunny_jacobson
+    python tools/bench_fem_pipeline.py --mesh _bunny_jacobson --steps 200 --json out.json
 """
 
 import argparse
@@ -40,8 +40,8 @@ from tetcut.methods.simulation_method import FEMMethod
 from tetcut.bench_utils import mem_report
 
 
-# Must stay identical to test_fem_cut.py, and --tet_scale must match whatever
-# export_tet_vtk.py used for the VTK handed to SOFA, or the comparison is void.
+# Must stay identical to examples/fem_cut.py, and --tet_scale must match whatever
+# the VTK exporter in the fork used for the VTK handed to SOFA, or the comparison is void.
 # Decimation target (target_faces) applied before tetrahedralization, per mesh.
 # None means use the mesh as-is.
 #
@@ -153,7 +153,7 @@ def main():
     p = argparse.ArgumentParser(description='Headless FEM benchmark')
     p.add_argument('--mesh', default='_bunny_jacobson', choices=list(MESH_CONFIG.keys()))
     p.add_argument('--tet_scale', type=float, default=1.0,
-                   help='Must match the value used by export_tet_vtk.py for the SOFA VTK')
+                   help='Must match the value used by the VTK exporter in the fork for the SOFA VTK')
     p.add_argument('--seed', type=int, default=5, help='Cut plane RNG seed (matches test_fem_cut)')
     p.add_argument('--cg_iters', type=int, default=25,
                    help='CG iterations (default: 25, matching the CGLinearSolver cap in the '

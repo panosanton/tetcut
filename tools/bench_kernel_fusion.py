@@ -34,8 +34,8 @@ Correctness is checked first: fused and unfused must leave identical fields,
 which also demonstrates that successive top-level loops inside one kernel are
 ordered.
 
-    python bench_fusion.py
-    python bench_fusion.py --iters 25 --steps 200
+    python tools/bench_kernel_fusion.py
+    python tools/bench_kernel_fusion.py --iters 25 --steps 200
 """
 import argparse
 import time

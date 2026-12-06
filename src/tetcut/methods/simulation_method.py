@@ -1613,7 +1613,7 @@ class FEMMethod(SimulationMethod):
 
         # ---- Carry the visible surface across the bake -----------------------
         # Reproduce the per-frame render's drawable-face computation (see
-        # _rebuild_render_from_precompute in taichi_simulation_system.py) at
+        # _rebuild_render_from_precompute in render/simulation_system.py) at
         # the current split state, then remap the triples into baked vertex
         # indices. This set becomes the next cut's orig_surf_set.
         cache = self._precomp_render_cache

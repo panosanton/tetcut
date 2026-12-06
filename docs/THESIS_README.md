@@ -73,7 +73,7 @@ Extracts the outer surface from the cut tetrahedral mesh and exports it as a new
 
 Trains a graph neural network on simulation trajectories to predict soft-tissue deformation in real-time.
 
-- Headless simulation runner implemented (`headless_sim.py`) -- strips OpenGL/ECS, exposes pure physics, method-agnostic
+- Headless simulation runner implemented (`headless.py`) -- strips OpenGL/ECS, exposes pure physics, method-agnostic
 - Dataset generation script implemented (`generate_dataset.py`) -- randomised cuts, ~11.5h for 3000 runs
 - `inspect_dataset.py` validates a .npz file
 - Data format: (T, N, 3) trajectory + post-cut graph per .npz, ~20 MB/file
@@ -96,7 +96,7 @@ Abstract interface (`SimulationMethod`) making the ECS system and headless runne
 
 Corotational FEM with implicit Euler integration and CG solver, running on GPU via Taichi.
 
-- `_FEMSimulator` (@ti.data_oriented) in `fem_simulator.py`
+- `_FEMSimulator` (@ti.data_oriented) in `fem/simulator.py`
 - Corotational neo-Hookean: `P = 2*mu*(F - R)`, R from polar decomposition of F
 - Implicit Euler: `(M + dt^2 K) v_new = M v_old + dt f`, solved by matrix-free PCG
 - Jacobi preconditioner (per-vertex diagonal of A), significantly reduces CG iterations
@@ -106,7 +106,7 @@ Corotational FEM with implicit Euler integration and CG solver, running on GPU v
 - Orphan constraint: zero-mass verts (stranded by sliver filtering) follow their nearest master with a fixed positional offset, so they move rigidly with the mesh without teleporting
 - `FEMMethod` in `simulation_method.py` wraps `_FEMSimulator` and implements the `SimulationMethod` interface
 - No substeps needed -- implicit integrator is unconditionally stable
-- `test_fem_cut.py` is the active FEM test
+- `examples/fem_cut.py` is the active FEM test
 
 **Pending optimizations (identified, not yet applied):**
 - Static loop unrolling in `_matmul` (`ti.static(range(...))`)
@@ -157,7 +157,7 @@ Corotational FEM with implicit Euler integration and CG solver, running on GPU v
 
 ### `src/tetcut/cutting/cut_utils.py`
 
-**Cut-pipeline helpers (extracted from `taichi_simulation_system.py`):**
+**Cut-pipeline helpers (extracted from `render/simulation_system.py`):**
 - `_cut_topology_physics()` -- shared topology helper used by both SpringMassMethod and FEMMethod
   - Pre-snaps near-plane verts (`0 < dist < snap_eps` snapped to `-snap_eps`) to prevent degenerate 1+3 splits
   - Extra seam-dup case for plane-hit ORIGs (`|signed_dist| < snap_eps * 10`, present in below-tets only): appended to `shared_list` so a below-half DUP is created for each. Ensures a below-half boundary face touching such a vertex has its on-plane corner anchored to something that moves with the below half.
@@ -267,25 +267,19 @@ Corotational FEM with implicit Euler integration and CG solver, running on GPU v
 - `--debug-colors` enables per-face green/blue/red shader
 - `hide_wound_faces=False`, `opening_speed=0.0` (no separation force -- FEM handles deformation)
 
-### `tools/test_random_cut.py` -- **ACTIVE SPRING-MASS TEST**
-- Taichi spring-mass simulation with randomised progressive blade cut
-- Same mesh/seed/debug-colors arguments as test_fem_cut.py
-- `hide_wound_faces=True`, `opening_speed=2.0`
+### Spring-mass demo -- **NOT IN THIS REPOSITORY**
+- `SpringMassMethod` and `_SpringMassSimulator` are implemented, in
+  `methods/simulation_method.py`, and the ECS drives either backend
+- No example script ships for it: `examples/` holds `fem_cut.py` only
+- The runnable spring-mass demo stayed in the frozen pyGandalf fork,
+  along with the earlier fixed-plane cut test that preceded it
 
-### `tools/test_cutting_simulation.py`
-- Earlier fixed-plane cut test, superseded by test_random_cut.py
-
-### `tools/test_sofa_simulation.py`
-- SOFA FEM simulation, kept for reference
-
-### `tools/test_tet_rendering.py`
-- Static surface rendering of a tetrahedralized mesh
-
-### `tools/test_exploded_tets.py`
-- Exploded tet view with hybrid normals
-
-### `tools/test_taichi.py`
-- TetGen pipeline + GPU quality analysis
+### Earlier demos -- **NOT IN THIS REPOSITORY**
+The SOFA comparison scene, the static tetrahedral surface render, the
+exploded tet view and the TetGen quality-analysis script all stayed in the
+frozen pyGandalf fork. The capabilities they exercised survive here: the
+SOFA backend is in `methods/simulation_method.py`, the exploded view in
+`viz/`, and mesh quality analysis in `tools/verify_meshes.py`.
 
 ---
 
@@ -326,9 +320,6 @@ python examples/fem_cut.py
 
 # FEM simulation (bunny, debug colors)
 python examples/fem_cut.py --mesh _bunny_jacobson --debug-colors
-
-# Spring-mass simulation
-python tools/test_random_cut.py --mesh sphere
 
 # Dataset generation (headless, 100 runs)
 python tools/generate_dataset.py --n_runs 100

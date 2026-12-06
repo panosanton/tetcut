@@ -1,8 +1,9 @@
 """
 Taichi FEM Simulation — Randomised Blade Cut
 
-Same scene as test_random_cut.py but uses FEMMethod (corotational FEM,
-implicit Euler, CG solver) instead of the spring-mass backend.
+Uses FEMMethod (corotational FEM, implicit Euler, CG solver) rather
+than the spring-mass backend. SpringMassMethod is implemented in
+tetcut.methods.simulation_method, but no example script ships for it.
 
 FEM params:
     young_modulus  — stiffness in Pa (default 5e4)

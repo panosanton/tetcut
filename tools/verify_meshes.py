@@ -5,7 +5,7 @@ Runs build_tetrahedral() on each candidate mesh and reports
 vertex/tet counts, timing, and any failures.
 
 Usage:
-    python My_tests/verify_meshes.py
+    python tools/verify_meshes.py
 """
 
 import time

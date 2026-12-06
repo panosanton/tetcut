@@ -54,7 +54,7 @@ NU = 0.0                 # so nominal and effective constants coincide
 E = 7.36e7               # chosen to put the tip deflection near L/50
 
 # (nx, ny, nz) ladder, refining length and cross-section together. Kept small so
-# the suite stays usable; My_tests/verify_fem.py runs the full ladder.
+# the suite stays usable; tools/verify_fem.py runs the full ladder.
 LADDER = [(5, 1, 1), (10, 1, 1), (10, 2, 2), (20, 2, 2)]
 
 
@@ -133,7 +133,7 @@ def test_deflection_converges_toward_euler_bernoulli(ladder):
 
     Observed sequence on this ladder: 0.123, 0.247, 0.348, 0.554 of the
     analytical deflection; continuing to 40x4x4 and 60x6x6 gives 0.825 and
-    0.910 (see My_tests/verify_fem.py).
+    0.910 (see tools/verify_fem.py).
     """
     ratios = [lvl['ratio'] for lvl in ladder]
     for a, b in zip(ratios, ratios[1:]):

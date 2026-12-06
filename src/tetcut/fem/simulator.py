@@ -24,7 +24,7 @@ Reduces CG iteration count by 2-5x compared to unpreconditioned CG.
 
 Cutting springs
 ---------------
-Compatible with the spring-based cutting interface in taichi_simulation_system.py.
+Compatible with the spring-based cutting interface in render/simulation_system.py.
 The _sa/_sb/_sr/_sk arrays hold cutting springs applied as explicit spring forces
 on top of the implicit FEM step.  Zeroing _sk[i] breaks a cutting spring without
 any topology rebuild.

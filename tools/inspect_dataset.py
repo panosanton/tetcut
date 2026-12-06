@@ -1,6 +1,6 @@
 """
 Quick inspection of a dataset .npz file.
-Usage:  python My_tests/inspect_dataset.py dataset/run_000000.npz
+Usage:  python tools/inspect_dataset.py dataset/run_000000.npz
 """
 import sys
 import numpy as np

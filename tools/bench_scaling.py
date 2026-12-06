@@ -25,8 +25,8 @@ pass (physics throughput and memory only), which is faster and more robust
 when you just want the scaling curve.
 
 Usage:
-    python My_tests/bench_scaling.py --out scaling.csv --json scaling.json
-    python My_tests/bench_scaling.py --no-cut             # uncut + memory only, fast
+    python tools/bench_scaling.py --out scaling.csv --json scaling.json
+    python tools/bench_scaling.py --no-cut             # uncut + memory only, fast
 """
 
 import argparse

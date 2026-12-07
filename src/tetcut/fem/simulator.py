@@ -837,7 +837,7 @@ class _FEMSimulator:
             ])
             F = Ds @ self._B[c]
 
-            # Polar decomposition: F = R @ S, R is rotation (faster than SVD)
+            # Polar decomposition: F = R @ S, R is a rotation
             #
             # R is a ROTATION even when det(F) < 0, i.e. when the element has
             # folded through itself. That is not generally true of a polar

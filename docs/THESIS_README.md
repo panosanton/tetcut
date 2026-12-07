@@ -114,21 +114,33 @@ Corotational FEM with implicit Euler integration and CG solver, running on GPU v
 
 ---
 
-## Modified Files
+## Components
 
-### `pyGandalf/utilities/mesh_lib.py`
+**This package modifies nothing in pyGandalf.** It imports the framework
+and extends it by registering components and systems, which is what makes
+it installable alongside a stock checkout. An earlier version of this file
+had a "Modified Files" section that said otherwise; the 353-line
+`mesh_lib.py` divergence it described belongs to the frozen pyGandalf
+fork this module was extracted from, not here.
 
-**Added:**
-- `TetrahedralMeshInstance` class - stores vertices (Nx3) and tetrahedra (Mx4)
-  - `extract_surface()` - extracts boundary faces with correct outward winding
-  - LEGACY methods kept for reference: `extract_all_faces()`, `extract_interior_and_surface_hybrid()`
-- `build_tetrahedral(name, path, target_faces=None, tet_scale=1.0)` - loads surface mesh, optionally simplifies, and tetrahedralizes
-- GPU-accelerated normal computation kernels (`_accumulate_normals_kernel`, `_normalize_normals_kernel`)
+### `src/tetcut/meshing/`
 
-**Fixed:**
-- USD mesh loading (.usd, .usda, .usdc)
-- Automatic normal recomputation for USD meshes
-- Outward winding correction for extracted surface faces
+The tetrahedral mesh machinery, which upstream `mesh_lib.py` does not have:
+
+- `tet_mesh.py` -- `TetrahedralMeshInstance`, holding vertices (Nx3) and
+  tetrahedra (Mx4)
+  - `extract_surface()` -- boundary faces with correct outward winding
+  - LEGACY, kept for reference: `extract_all_faces()`,
+    `extract_interior_and_surface_hybrid()`
+- `build.py` -- `build_tetrahedral(name, path, target_faces=None,
+  tet_scale=1.0)`: loads a surface mesh, optionally simplifies it, and
+  tetrahedralizes
+- `surface_loader.py` -- OBJ and USD loading (.usd, .usda, .usdc), with
+  normals recomputed for USD meshes. USD is loaded here rather than
+  through the framework because the framework's own USD branch is
+  unreachable: upstream `mesh_lib.py` guards it with `if False:`
+- the GPU normal kernels are in `cutting/cut_utils.py`
+  (`_accumulate_normals_kernel`, `_normalize_normals_kernel`)
 
 ### `src/tetcut/methods/simulation_method.py`
 

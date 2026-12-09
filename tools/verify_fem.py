@@ -165,7 +165,8 @@ def section_slivers(out):
 
 # ----------------------------------------------------------------------
 def section_material(out):
-    hdr('4. Material model (default path): no volumetric term, so nu_eff = 0 '
+    hdr('4. Material model, lambda = 0 (the HARNESS default, not the '
+        'simulator default): no volumetric term, so nu_eff = 0 '
         'and E_eff = E/(1+nu)')
     verts, tets, vid = fk.grid_mesh(3, 3, 3)
     x = fk.apply_affine(verts, np.diag([1.01, 1.0, 1.0]))
@@ -327,7 +328,9 @@ def section_locking(out):
         print(flush=True)
     print('  Reading: "on, nu=0.0" must reproduce "off, nu=0.3" exactly (lambda=0).')
     print('  Locking is mild at nu=0.3 and severe near the incompressible limit,')
-    print('  and refinement does not cure it. Hence volumetric=False by default.', flush=True)
+    print('  and refinement does not cure it. This is why the volumetric term was', flush=True)
+    print('  once disabled by default; it is ENABLED in the delivered module, and', flush=True)
+    print('  the locking measured here is the price of realising (E, nu).', flush=True)
     out['locking'] = dict(analytic_tip=analytic, rows=rows)
 
 

@@ -30,8 +30,13 @@ Why a quasi-Newton solve and not the time integrator. `step()` cannot reach this
 equilibrium in reasonable time. Measured: 4,000 steps at dt=0.05 reached 54% of
 the converged deflection and was still creeping, because the solver's Jacobian
 omits dR/dF (see test_stiffness_operator) and bending is rotation-dominated, so
-the implicit step is a badly scaled Newton step. At dt=0.5 with 400 CG
-iterations the integrator diverged outright on this clean mesh. Both are
+the implicit step is a badly scaled Newton step. A divergence was also
+recorded at dt=0.5 with 400 CG iterations on this clean mesh, but it does
+NOT reproduce against the delivered module: re-run, that configuration
+creeps monotonically to a tip deflection of 0.011065, agreeing with the
+static solve to three significant figures. The original run was made against
+the earlier frozen implementation. See the open-problem section of the
+thesis's degeneracy chapter; do not quote the divergence as current. Both are
 recorded in the thesis notes as findings; neither is a usable path to a static
 solution.
 

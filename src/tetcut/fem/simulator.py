@@ -333,10 +333,12 @@ class _FEMSimulator:
         The material constants this simulator actually realises, as opposed to
         the ones passed in.
 
-        With `volumetric=False` (the default) the stress carries no lambda term,
-        so the material is the lambda = 0 case: no Poisson effect at all, and a
-        Young's modulus of 2*mu = E/(1+nu). With `volumetric=True` the requested
-        constants are realised exactly.
+        With `volumetric=True`, which IS the default (see the signature above),
+        the requested constants are realised exactly. With `volumetric=False` the
+        stress carries no lambda term, so the material is the lambda = 0 case: no
+        Poisson effect at all, and a Young's modulus of 2*mu = E/(1+nu). That is
+        the case the test harness builds by default, which is not the same thing
+        as this class's default and has been confused with it more than once.
 
         Use these, not the constructor arguments, in any comparison against an
         analytical elasticity solution or in any text that states what material

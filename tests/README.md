@@ -93,9 +93,13 @@ depends on them. Each says so in its docstring.
 It cannot reach a static equilibrium in reasonable time. Measured: 4,000 steps
 at `dt=0.05` reached 54% of the converged deflection and was still creeping,
 because the solver's Jacobian drops `dR/dF` and bending is rotation-dominated.
-At `dt=0.5` with `cg_iters=400` the integrator diverges outright on a clean
-480-element beam. The test therefore solves the true nonlinear equilibrium in
-float64 with `K` used only as a preconditioner.
+A divergence was also recorded at `dt=0.5` with `cg_iters=400` on a clean
+480-element beam, but it does **not** reproduce against the delivered module:
+re-run, that configuration creeps monotonically to a tip deflection of 0.011065,
+which agrees with the static solve to three significant figures. The original
+run was made against the earlier frozen implementation, so do not quote the
+divergence as current behaviour. The test therefore solves the true nonlinear
+equilibrium in float64 with `K` used only as a preconditioner.
 
 Float64 is also required, not a convenience: at equilibrium the nodal elastic
 terms are ~600x the nodal weight they must cancel to, so float32 noise exceeds

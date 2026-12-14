@@ -583,19 +583,25 @@ class FEMMethod(SimulationMethod):
                                     `method._simulator.effective_constants()` to
                                     see what you are actually simulating.
     corotational_tangent
-                   : bool  = True   differentiate the rotation in the implicit
+                   : bool  = False  differentiate the rotation in the implicit
                                     Jacobian instead of holding it at the rest
-                                    shape. The old tangent is 13% wrong at
-                                    rest and 37% wrong at a 25 degree rotation;
+                                    shape. The default tangent is 66 to 103 per
+                                    cent wrong once an element has rotated;
                                     this one matches a central difference of the
                                     force to float precision wherever it is not
                                     projected (tools/verify_corotational_tangent.py).
-                                    ON by default since it was measured to take
+                                    OFF by default, which is a trade and not an
+                                    oversight: being correct about rigid
+                                    rotation, it offers no resistance to the
+                                    rotational zero modes sliver culling leaves
+                                    behind, and at the delivered nu = 0.3
+                                    lambda/mu is 1.5 so it buys little. Pass
+                                    True from about nu = 0.4 up, where it takes
                                     the reversing fraction from 90.1% to 3.0% at
                                     nu = 0.45 under a hard sustained pull; costs
-                                    +4.0% per step. Pass False for the tangent
-                                    that every result before that was measured
-                                    with. It does NOT cure locking: it makes a
+                                    +4.0% per step. See the trade recorded in
+                                    fem/simulator.py beside the formulas. It
+                                    does NOT cure locking: it makes a
                                     tissue-like Poisson ratio usable, not
                                     correct.
     tangent_psd    : bool  = True   project that tangent onto the positive

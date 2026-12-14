@@ -305,7 +305,7 @@ def main():
     print('%6s %11s %10s %12s %10s %11s'
           % ('nu', 'depth seen', 'bulge', 'peak pull', 'capped', 'cursor lag'))
     print('-' * 66)
-    for nu, _, _, _, _, dep, bul, pull, cap, lag, _ in rows:
+    for nu, _, _, _, _, dep, bul, pull, cap, lag, _, _ in rows:
         print('%6.2f %11.4f %10.4f %12.1f %9.0f%% %11.4f'
               % (nu, dep, bul, pull, 100 * cap, lag))
 

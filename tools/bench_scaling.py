@@ -39,8 +39,9 @@ from pathlib import Path
 
 
 # Each entry is (mesh, tet_scale, label). tet_scale > 1 coarsens the interior,
-# so the bunny appears at two resolutions to anchor a same-geometry pair at the
-# high end while the other meshes give genuinely different shapes and sizes.
+# but the delivered sweep uses seven distinct meshes at tet_scale 1.0 and the
+# bunny appears once. An earlier list anchored a same-geometry pair by listing
+# the bunny at two resolutions; that is no longer what this runs.
 # Edit freely -- the sweep just runs whatever is listed.
 # Distinct-size ladder (the target_faces per mesh live in bench_fem_pipeline's
 # MESH_CONFIG). Ascending toward the bunny, which is the largest / stress test.

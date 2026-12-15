@@ -547,13 +547,16 @@ class FEMMethod(SimulationMethod):
     """
     Taichi GPU corotational FEM backend.
 
-    Unconditionally stable — uses an implicit Euler integrator with a
-    matrix-free conjugate gradient solver.  One step per frame; no substeps.
+    Implicit Euler with a matrix-free conjugate gradient solver. One step per
+    frame by default. NOT unconditionally stable in practice: see
+    _FEMSimulator's module docstring, and `adaptive_substeps` below, which
+    subdivides a frame when the step runs away at a large dt.
 
     params keys (all optional, defaults shown)
     ------------------------------------------
-    young_modulus  : float = 3.5714e4  stiffness in Pa. With the default
-                                    poisson_ratio=0 this IS the realised modulus.
+    young_modulus  : float = 3.5714e4  stiffness in Pa. Realised as given under
+                                    the defaults poisson_ratio=0.3 and
+                                    volumetric=True.
                                     If you raise poisson_ratio without also
                                     setting volumetric=True, the realised modulus
                                     becomes young_modulus/(1+poisson_ratio).
@@ -2790,7 +2793,9 @@ class FEMMethod(SimulationMethod):
         Progressive per-frame topology grower.
 
         Computes the new split_mask from the schedule (crossing tets whose
-        centroid the blade has reached). If it differs from the current
+        first vertex along the blade direction it has reached: the schedule
+        is the per-vertex blade projection reduced by min, not the
+        centroid). If it differs from the current
         _split_mask, re-invokes _cut_topology_physics on the pristine tets
         with the new mask, rebuilds the FEM sim topology in place, and
         rebuilds the seam_pairs list. Broken state is preserved by

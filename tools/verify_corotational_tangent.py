@@ -112,7 +112,7 @@ def smallest_eigenvalue(sim, n):
     tangent passed this check in the first place and then broke in use. The
     mass term dominates A along a random direction, so random sampling finds
     a positive number almost whatever K is doing; the failing direction is
-    one localised mode out of 162 and is essentially never drawn. The mesh
+    one localised mode out of 336 and is essentially never drawn. The mesh
     here is small enough to assemble A in full and diagonalise it, which
     answers the question instead of sampling it.
     """

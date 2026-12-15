@@ -29,8 +29,12 @@ import femkit as fk
 
 E, NU = 1.0e5, 0.3
 
-# Observed worst case over the cases below is ~7.4e-5 of the 1%-stretch force
-# (float32 polar decomposition noise). One order of magnitude of headroom.
+# Observed worst case over the cases below is ~3.1e-4 of the 1%-stretch force
+# (float32 polar decomposition noise), and it comes from the two translating
+# cases: translate 10 gives 3.12e-4 and rotate + translate 3.06e-4, where the
+# worst rotation-only case is 3.87e-5. Re-measured 2026-12-15; the old comment
+# here said ~7.4e-5, which is the rotation-only range and not the worst of
+# this list. Half an order of magnitude of headroom, not one.
 TOL = 1.0e-3
 
 RIGID_CASES = [

@@ -105,7 +105,9 @@ Corotational FEM with implicit Euler integration and CG solver, running on GPU v
 - `sliver_vol_threshold` filters near-degenerate tets near the cut plane to avoid degenerate forces
 - Orphan constraint: zero-mass verts (stranded by sliver filtering) follow their nearest master with a fixed positional offset, so they move rigidly with the mesh without teleporting
 - `FEMMethod` in `simulation_method.py` wraps `_FEMSimulator` and implements the `SimulationMethod` interface
-- No substeps needed -- implicit integrator is unconditionally stable
+- One implicit step per frame by default; `adaptive_substeps` subdivides a
+  frame when a large dt makes the step run away (it is not unconditionally
+  stable in practice: rest-shape Jacobian, fixed CG budget, volumetric term)
 - `examples/fem_cut.py` is the active FEM test
 
 **Pending optimizations (identified, not yet applied):**

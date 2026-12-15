@@ -5,16 +5,27 @@ GPU-accelerated implicit FEM for tetrahedral meshes.
 
 Elasticity model
 ----------------
-Corotational neo-Hookean (mu term only, linearized stiffness for implicit solve):
+Corotated linear elasticity: linear in strain within the rotated frame,
+NOT neo-Hookean. Linearized stiffness for the implicit solve.
     F  = Ds @ B          -- deformation gradient
     R  = polar decomp    -- rotation from F = R @ S
-    P  = 2*mu*(F - R)    -- first Piola-Kirchhoff stress
+    P  = 2*mu*(F - R)                 -- deviatoric part
+       + lam*(tr(R^T F) - 3)*R        -- volumetric part
+The volumetric term is NOT optional in the delivered build: volumetric
+defaults to True, which is what makes the Poisson ratio realised. _la_eff
+is 0 only if the simulator was built with volumetric=False.
 
 Integration
 -----------
 Implicit Euler via matrix-free preconditioned conjugate gradient (PCG):
     (M - dt^2 * K) v_new = M*v_old + dt*f
-This is unconditionally stable regardless of dt or stiffness.
+Unconditionally stable in the linear sense only, and the delivered solver
+is not the linear case: the Jacobian is the rest-shape one rather than the
+true tangent, CG runs a fixed iteration budget rather than to convergence,
+and the volumetric term can run away at a large dt. Measured on the bunny
+at nu = 0.4: dt = 0.01 reached 1005 per cent mean strain with 46 inverted
+elements and kept growing, where dt = 0.0025 unwound to rest. See step()
+and the adaptive_substeps path.
 
 Preconditioner
 --------------
@@ -637,7 +648,8 @@ class _FEMSimulator:
         If a slot is still ACTIVE (_W[c] > 0) when disabled, deactivate it first
         (remove its mass contribution, set _W[c] = 0). Otherwise it keeps
         contributing an elastic force through a now rest-degenerate reference
-        (_W_rest = 0 -> singular rest inverse _B), which produces a huge garbage
+        (a live sliver's force grows as 1/det through B^T B), which produces a
+        huge garbage
         force that flings its verts to infinity. Mirrors _deactivate_tets_kernel.
         """
         for i in range(slots.shape[0]):

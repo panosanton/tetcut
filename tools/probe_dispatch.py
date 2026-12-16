@@ -335,6 +335,24 @@ def one_repeat(method, sim, dt, name, rep, args):
             'sweep': sweep}
 
 
+def _at_cap(r, args):
+    """The TIMED ms/step at the nominal cap, falling back to the fit.
+
+    Two summary keys divide by a step cost, and both must divide by this
+    one rather than by `fit['step_at_nominal_ms']`, which is
+    `intercept + cap * slope` and therefore a property of the regression.
+    `drift_first_to_last_pct` was corrected to use this in an earlier
+    round; `dispatch_share_pct` was not, and the thesis quoted it for days
+    (ch6:159, 50 and 44 per cent, where the timed denominator gives 47 and
+    46). Promoted from a closure inside `probe_mesh` so both callers reach
+    it. Pass P8, 2026-12-16.
+    """
+    for row in r['sweep']:
+        if row['cg_iters'] == args.cg_iters:
+            return row['ms_per_step']
+    return r['fit']['step_at_nominal_ms']
+
+
 def probe_mesh(name, args):
     print('=' * 78)
     print('%s' % name)
@@ -433,7 +451,18 @@ def probe_mesh(name, args):
     med_it = summary['ms_per_iteration']['median']
     med_floor = summary['floor_ms_per_call']['median']
     summary['gpu_work_per_iteration_ms'] = med_it - med_floor
-    med_step = summary['step_at_nominal_ms']['median']
+    # Divided by the TIMED step at the nominal cap, not the fitted one.
+    # This used to use summary['step_at_nominal_ms'], which made the share
+    # a share of a regression rather than of a measured step: on the
+    # delivered run it read 50.2 and 43.6 per cent, a six-point gap
+    # between the meshes, where the timed denominator gives 47.0 and 45.6,
+    # a gap of under a point and a half, because the fit reverses which
+    # mesh is dearer. The correction below was already made for
+    # drift_first_to_last_pct for exactly this reason, and MEASUREMENTS.md
+    # already told readers not to quote that key -- but this one was
+    # quoted in the thesis and was missed. Found by pass P8, 2026-12-16.
+    summary['step_at_cap_ms'] = stats([_at_cap(r, args) for r in reps])
+    med_step = summary['step_at_cap_ms']['median']
     summary['dispatch_share_pct'] = (100.0 * total * med_floor / med_step
                                      if med_step else 0.0)
 
@@ -449,14 +478,8 @@ def probe_mesh(name, args):
     # cent on the liver and tripped the flag below, where the timed cap
     # measurement drifted +3.4, the difference being almost entirely one
     # repeat whose fit traded intercept against slope.
-    def _at_cap(r):
-        for row in r['sweep']:
-            if row['cg_iters'] == args.cg_iters:
-                return row['ms_per_step']
-        return r['fit']['step_at_nominal_ms']
-
-    first = _at_cap(reps[0])
-    last = _at_cap(reps[-1])
+    first = _at_cap(reps[0], args)
+    last = _at_cap(reps[-1], args)
     drift = (last - first) / first * 100.0 if first else 0.0
     summary['drift_first_to_last_pct'] = drift
 

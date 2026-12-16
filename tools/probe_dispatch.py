@@ -350,6 +350,15 @@ def _at_cap(r, args):
     for row in r['sweep']:
         if row['cg_iters'] == args.cg_iters:
             return row['ms_per_step']
+    # The fallback is LOUD. Silently returning the fitted step here would
+    # quietly restore the denominator this function exists to replace, and
+    # the figure would look measured. Raised by the re-check of pass P8.
+    print('    WARNING: --cg_iters %d is not in the sweep grid %s, so the '
+          'FITTED step is being used as the denominator. Any share or '
+          'drift computed from this run is a property of the regression, '
+          'not a measurement.'
+          % (args.cg_iters, [row['cg_iters'] for row in r['sweep']]),
+          flush=True)
     return r['fit']['step_at_nominal_ms']
 
 
@@ -496,8 +505,15 @@ def probe_mesh(name, args):
     print('    floor ms/call       %s' % fmt(summary['floor_ms_per_call'], 4))
     print('    fixed ms            %s' % fmt(summary['intercept_ms'], 3))
     print('    ms per iteration    %s' % fmt(summary['ms_per_iteration'], 4))
-    print('    step@%-2d ms          %s'
+    # Both denominators are printed, and labelled, because quoting the
+    # wrong one of them put two wrong figures in the thesis for days. The
+    # FITTED step is intercept + cap * slope; the TIMED one is the measured
+    # ms/step at that cap. They disagree, and on the delivered run they
+    # disagree about which mesh is dearer.
+    print('    step@%-2d ms fitted   %s'
           % (args.cg_iters, fmt(summary['step_at_nominal_ms'], 3)))
+    print('    step@%-2d ms timed    %s   <- shares divide by this'
+          % (args.cg_iters, fmt(summary['step_at_cap_ms'], 3)))
     print('    R2                  %s' % fmt(summary['r2'], 5))
     print('    GPU work/iteration  %.4f ms   dispatch share %.1f%%'
           % (summary['gpu_work_per_iteration_ms'],

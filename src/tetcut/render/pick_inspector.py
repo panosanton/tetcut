@@ -16,6 +16,8 @@ The picker reads live positions from comp.method.get_positions() and
 walks numpy arrays; it never touches Taichi kernels.
 """
 
+import math
+
 import numpy as np
 import glm
 import OpenGL.GL as gl
@@ -206,8 +208,42 @@ def pick_and_dump(comp, mesh_comp, camera_comp, camera_transform,
     _dump_picked_face_normals(comp, mesh_comp, face_row, face_verts)
 
     # ---- Parent tets --------------------------------------------------------
+    # RENDER_DUPs (>= n_phys) must be resolved back to their physics index
+    # BEFORE searching the tet array, which only ever holds physics indices.
+    # Without this, every face carrying a disc-rim or old-wound duplicate
+    # reports "Parent tets (0): []" by construction. And because the "all
+    # parents inert" warning below is guarded on having found at least one
+    # parent, the inspector was structurally silent on exactly the faces it
+    # was written to diagnose: the wound faces at the disc rim, which are the
+    # ones that cave in. A face the instrument cannot see is indistinguishable
+    # from a face with no parent at all.
     tets_np = comp.simulator._tets.to_numpy()[:comp.simulator.n_tets]
-    parent_tets = _find_tets_containing_vectorised(face_verts, tets_np)
+    raw_fv = [int(v) for v in face_verts]
+    search_verts = np.asarray(raw_fv, dtype=np.int64)
+    dsi = comp._disc_split_phys_idx
+    if dsi is not None and len(dsi) > 0 and n_phys is not None:
+        rmask = search_verts >= n_phys
+        if rmask.any():
+            _dsi = np.asarray(dsi, dtype=np.int64)
+            _off = search_verts[rmask] - n_phys
+            _ok = _off < len(_dsi)
+            if not _ok.all():
+                print(f"[Pick] WARNING: {int((~_ok).sum())} RENDER_DUP index "
+                      f"past the end of _disc_split_phys_idx "
+                      f"({len(_dsi)} entries), so it is not resolvable")
+            _res = search_verts[rmask].copy()
+            _res[_ok] = _dsi[_off[_ok]]
+            search_verts[rmask] = _res
+    resolved_fv = [int(v) for v in search_verts]
+    if resolved_fv != raw_fv:
+        print(f"[Pick] Parent search on resolved verts {resolved_fv} "
+              f"(RENDER_DUP -> physics source)")
+    n_distinct = len(set(resolved_fv))
+    if n_distinct < 3:
+        print(f"[Pick] WARNING: the resolved triple has only {n_distinct} "
+              f"distinct physics verts, so it does not name one face; the "
+              f"parent list below is every tet holding all of them")
+    parent_tets = _find_tets_containing_vectorised(search_verts, tets_np)
     print(f"[Pick] Parent tets ({len(parent_tets)}): {parent_tets}")
 
     # FEM activation + sliver bookkeeping for each parent slot.
@@ -260,6 +296,22 @@ def pick_and_dump(comp, mesh_comp, camera_comp, camera_transform,
         print(f"[Pick]   >> ALL {len(_pw)} parent tet(s) INERT: this drawn face "
               f"carries NO elastic stiffness; its shape follows its verts' "
               f"other live tets only")
+    elif len(_pw) > 0:
+        _nlive = sum(1 for w in _pw if w > 0.0)
+        print(f"[Pick]   >> {_nlive} of {len(_pw)} parent tet(s) LIVE: this "
+              f"face's shape IS controlled by an element, so a displacement "
+              f"here is that element's equilibrium, not an unbacked face")
+    else:
+        # Now that RENDER_DUPs are resolved, an empty list is a real result
+        # rather than an artefact of searching physics indices for a render
+        # index. It means no tetrahedron, live or inert, has these three
+        # vertices as a face: the face is drawn from a triple that was never
+        # an element face, which is the phantom class the CollarFilter exists
+        # to catch.
+        print(f"[Pick]   >> NO parent tet at all, live or inert, holds these "
+              f"three verts. The face is drawn from a triple that is not an "
+              f"element face (phantom), OR the surface arrays are keyed to a "
+              f"topology the simulator no longer holds")
 
     # ---- Bake history (why is this face in/out of the carried set?) --------
     _dump_bake_history(method, face_verts, n_orig)
@@ -292,7 +344,10 @@ def pick_and_dump(comp, mesh_comp, camera_comp, camera_transform,
         print(f"[OldWound] check skipped ({_e})")
 
     # ---- Per-vertex live state ---------------------------------------------
-    _dump_vertex_states(comp, list(set(int(v) for v in face_verts)
+    # resolved_fv is in here so a RENDER_DUP's physics source gets a state
+    # line too. Without it the dup prints "outside active range" and the
+    # vertex whose motion it actually follows never appears at all.
+    _dump_vertex_states(comp, list(set(raw_fv) | set(resolved_fv)
                                     | {int(v) for ti in parent_tets
                                        for v in tets_np[ti]}),
                         n_orig=n_orig, n_split=n_split)
@@ -371,6 +426,18 @@ def _dump_picked_face_normals(comp, mesh_comp, face_row, face_verts):
         return
 
     label = "exploded" if exploded else "indexed"
+    # A flat-shaded face carries the same normal in all three slots, which is
+    # the expected case and does not need three identical lines. Only the
+    # disagreement is worth the room.
+    _same = (len(normals) == 3
+             and float(np.abs(normals - normals[0]).max()) <= 1e-6)
+    if _same:
+        n = normals[0]
+        print(f"[Pick] Face-vertex normals ({label} VBO, buffer[1]): all 3 "
+              f"slots ({slots[0]}..{slots[-1]}) identical, "
+              f"n=({n[0]:+.4f}, {n[1]:+.4f}, {n[2]:+.4f})  "
+              f"|n|={float(np.linalg.norm(n)):.4f}")
+        return
     print(f"[Pick] Face-vertex normals ({label} VBO, buffer[1]):")
     for k, (s, v) in enumerate(zip(slots, face_verts)):
         n = normals[k]
@@ -427,7 +494,8 @@ def _stiffness_block(sim, v, dt, n_v, n_t):
     return A
 
 
-def _report_hinge(sim, v, m, fx, dt, pos, nbrs):
+def _report_hinge(sim, v, m, fx, dt, pos, nbrs,
+                  v_open=None, impulse_dir=None, observed_disp=None):
     """
     Print the anisotropy of the vertex's stiffness, its softest axis, and how
     that axis compares with its own inertia over one step.
@@ -436,6 +504,18 @@ def _report_hinge(sim, v, m, fx, dt, pos, nbrs):
     interior vertex in the same dump is the control: if it also comes back
     strongly anisotropic then the measurement is wrong and nothing it says
     about the suspect counts. The verdict line below is a hint, not evidence.
+
+    v_open, impulse_dir and observed_disp turn the anisotropy into a test
+    against the symptom rather than a number to admire. The opening impulse is
+    applied by `advance_blade` as a VELOCITY increment of `opening_speed`
+    along +-cut_normal, given to every newly broken seam vertex alike,
+    with no regard for how much support that vertex has left. So the
+    excursion it buys is v0/omega along an axis, with omega = sqrt(k/m) for
+    that axis, and the question a dent poses is whether any axis is soft
+    enough to let the measured displacement happen. A dent an order of
+    magnitude past what the diagonal stiffness allows needs a soft axis to
+    explain it, and the impulse can only excite an axis it has a component
+    along, which is why the alignment with impulse_dir is printed too.
     """
     if fx == 1:
         print(f"[Pick]     hinge: vert is FIXED -- _matmul uses an identity "
@@ -463,6 +543,64 @@ def _report_hinge(sim, v, m, fx, dt, pos, nbrs):
     print(f"[Pick]     hinge: softest axis=({axis[0]:+.4f}, {axis[1]:+.4f}, "
           f"{axis[2]:+.4f})  dt^2*k/m along it={r_soft:.3g} "
           f"(stiffest {r_stiff:.3g})")
+
+    # ---- Does the impulse explain the displacement? -------------------------
+    # The dent only appears when something moves, so the test is whether the
+    # opening impulse can carry this vertex as far as it has actually gone.
+    # A velocity v0 against a stiffness k on a mass m travels about
+    # v0 * sqrt(m/k) = v0/omega before the material arrests it.
+    if v_open is not None and float(v_open) > 0.0 and m > 0.0:
+        v0 = float(v_open)
+        exc = {}
+        for nm, kk in (('softest', soft), ('stiffest', stiff)):
+            exc[nm] = (v0 * math.sqrt(m / kk)) if kk > 0.0 else float('inf')
+        # The soft/stiff excursions are kept computed for the fallback below
+        # but not printed: the stiffness along the impulse supersedes them,
+        # because that is the only direction anything pushed.
+        k_imp = None
+        if impulse_dir is not None:
+            d = np.asarray(impulse_dir, dtype=np.float64)
+            dn = float(np.linalg.norm(d))
+            if dn > 1e-12:
+                d = d / dn
+                cosa = abs(float(np.dot(d, axis)))
+                # THE quantity for this symptom. The impulse is along
+                # +-cut_normal and the off-plane displacement is measured
+                # along the same axis, so what decides how far the vertex
+                # gets is the directional stiffness d^T K d, not the softest
+                # eigenvalue and not the scalar diag_K. Reporting an
+                # eigenvalue here instead would compare the displacement
+                # against a direction nothing pushed along.
+                k_imp = float(d @ K3 @ d)
+                exc_imp = ((v0 * math.sqrt(m / k_imp)) if k_imp > 0.0
+                           else float('inf'))
+                print(f"[Pick]     hinge: along the impulse k={k_imp:.4e}, "
+                      f"arrests v0={v0:.3g} after {exc_imp:.4g}; "
+                      f"|cos| to softest axis={cosa:.3f}"
+                      f"{' (drives it)' if cosa > 0.5 else ' (barely excites it)'}")
+        if observed_disp is not None and float(observed_disp) > 0.0:
+            od = float(observed_disp)
+            k_need = m * (v0 / od) ** 2
+            # A cut-made vert is born ON the plane, so off-plane distance is
+            # its travel since the cut, bulk motion of its half included.
+            print(f"[Pick]     hinge: off-plane {od:.4g}, which needs "
+                  f"k={k_need:.3e} to stop there")
+            if k_imp is not None and k_imp > 0.0:
+                # One honest comparison, in the direction that was pushed.
+                if k_imp <= k_need * 1.5:
+                    print(f"[Pick]     >> impulse alone accounts for it "
+                          f"(k_impulse {k_imp:.3e} <= {k_need:.3e}); no hinge "
+                          f"needed. Check the control vert for bulk motion")
+                else:
+                    print(f"[Pick]     >> impulse does NOT account for it: "
+                          f"{k_imp / k_need:.1f}x too stiff along the push, "
+                          f"so one impulse stops short. Suspect re-excitation "
+                          f"over frames, a moved rest shape, or a constraint")
+            elif exc['stiffest'] < od <= exc['softest']:
+                print(f"[Pick]     >> no impulse direction was given, but "
+                      f"only the soft axis could reach this far: too far for "
+                      f"the stiff directions, within reach along the soft one")
+
     if soft <= 0.0:
         print(f"[Pick]     >> NEGATIVE stiffness eigenvalue: this vertex "
               f"contributes an indefinite block to A, which CG is not valid "
@@ -491,13 +629,18 @@ def _report_hinge(sim, v, m, fx, dt, pos, nbrs):
         if len(D) >= 2:
             sv = np.linalg.svd(D, compute_uv=False)
             sv = np.pad(sv, (0, max(0, 3 - len(sv))))
-            print(f"[Pick]     hinge: live-neighbour directions ({len(D)}) "
-                  f"singular values = {sv[0]:.3f} {sv[1]:.3f} {sv[2]:.3f} "
-                  f"(context only; a near-zero third means support comes from "
-                  f"one plane)")
+            # Context only, so it earns a line only when it says something:
+            # a third singular value well below the first means the live
+            # neighbours lie near one plane and cannot brace the vertex out
+            # of it. Printed when that ratio is under a fifth.
+            if sv[0] > 1e-9 and sv[2] / sv[0] < 0.2:
+                print(f"[Pick]     hinge: live-neighbour directions "
+                      f"({len(D)}) singular values {sv[0]:.3f} {sv[1]:.3f} "
+                      f"{sv[2]:.3f}: support lies near ONE PLANE, so it "
+                      f"cannot brace this vertex out of that plane")
 
 
-def _report_opening(comp, v, cut_normal, vv):
+def _report_opening(comp, v, cut_normal, vv, notes=None):
     """
     Is this vertex on the receiving end of the opening impulse?
 
@@ -541,9 +684,11 @@ def _report_opening(comp, v, cut_normal, vv):
     # Side label, which is what the physics actually groups the halves by --
     # not the geometric sign of dist_to_plane, which is float noise near the
     # plane (see the master-picking comment in _build_sliver_and_orphan_data).
+    # Folded into the delivered line below rather than given a line of its own,
+    # which it did not earn at one integer per vertex.
     _sl = getattr(method, '_full_side_label', None)
-    if _sl is not None and v < len(_sl):
-        print(f"[Pick]     opening: side_label={int(_sl[v])}")
+    _sl_str = (f" side_label={int(_sl[v])}"
+               if (_sl is not None and v < len(_sl)) else "")
 
     # What the ramp still owes it.
     q = getattr(method, '_opening_ramp_queue', None) or []
@@ -575,13 +720,25 @@ def _report_opening(comp, v, cut_normal, vv):
     s = getattr(method, '_opening_imp_sum', None)
     c = getattr(method, '_opening_imp_cnt', None)
     if s is None:
-        print(f"[Pick]     opening: no opening impulse has been delivered to "
-              f"ANY vertex yet this session")
+        # NOT "none was delivered". The accumulator is created on the first
+        # logged delivery, so its absence means nothing has been logged, which
+        # is a different claim: a path that delivers without logging reads
+        # exactly the same here. Say which this is.
+        #
+        # It is a session-wide fact, so it is said once per dump rather than
+        # once per vertex.
+        if notes is None or 'imp' not in notes:
+            print(f"[Pick]     opening: no opening impulse RECORDED this "
+                  f"session (session-wide). That means none was logged, not "
+                  f"necessarily that none was delivered; check that the path "
+                  f"taken calls _log_opening_impulse")
+            if notes is not None:
+                notes.add('imp')
     elif v < len(s):
         vn = float(np.dot(vv, cut_normal)) if cut_normal is not None else float('nan')
-        print(f"[Pick]     opening: delivered so far {float(s[v]):+.4f} along "
-              f"the normal over {int(c[v])} frame(s); vertex currently carries "
-              f"{vn:+.4f} along it")
+        print(f"[Pick]     opening: delivered {float(s[v]):+.4f} along the "
+              f"normal over {int(c[v])} frame(s); now carries {vn:+.4f} "
+              f"along it{_sl_str}")
         if int(c[v]) == 0:
             print(f"[Pick]     >> never received an opening impulse")
         elif abs(vn) > 0.5 * abs(float(s[v])) and abs(float(s[v])) > 1e-6:
@@ -592,7 +749,8 @@ def _report_opening(comp, v, cut_normal, vv):
                   f"neighbours within a step")
 
 
-def _report_patch_modes(comp, v, sup, pos, mass, fixed, dt, n_orig, n_split):
+def _report_patch_modes(comp, v, sup, pos, mass, fixed, dt, n_orig, n_split,
+                        seen=None):
     """
     The softest way the vertex's local cluster can move, and whether that way
     is a rotation.
@@ -639,6 +797,18 @@ def _report_patch_modes(comp, v, sup, pos, mass, fixed, dt, n_orig, n_split):
         print(f"[Pick]     patch modes: group of {len(grp)} is too large to "
               f"probe interactively; skipped")
         return
+
+    # Verts of one face usually share a cluster, so without this the identical
+    # eight-line report is printed once per vertex AND the 3N matmuls behind
+    # it are repeated. Three verts of a 5-group cost 45 matmuls to say the
+    # same thing twice.
+    key = tuple(int(g) for g in grp)
+    if seen is not None:
+        if key in seen:
+            print(f"[Pick]     patch modes: same {len(grp)}-vert group as "
+                  f"vert {seen[key]} above; not re-probed")
+            return
+        seen[key] = int(v)
 
     sim = comp.simulator
     N = len(grp)
@@ -799,9 +969,13 @@ def _report_live_tets(comp, v, sup, n_orig, n_split, pos, cut_normal,
               f"live tets span both sides of the cut. The opening is pulling "
               f"those apart at full separation speed every frame, which is a "
               f"force dragging this vertex back across the plane")
-    else:
-        print(f"[Pick]     >> no live tet spans the cut: the halves are "
-              f"properly separated here")
+    # The two negatives below are the normal case and were costing three lines
+    # per vertex to say nothing happened. They are collapsed into one summary
+    # line at the end instead of dropped, because a check that prints nothing
+    # on success makes "it passed" and "it never ran" the same output.
+    _clean = []
+    if crossed <= 0:
+        _clean.append('no tet spans the cut')
     # The documented steady-pull mechanism: a kinematically driven corner of a
     # LIVE element leaves that element's elastic force unbalanced, and the
     # reaction is pumped into its free neighbours every frame. Measured in
@@ -816,11 +990,9 @@ def _report_live_tets(comp, v, sup, n_orig, n_split, pos, cut_normal,
               f"tet's force is unbalanced and the reaction lands here -- a "
               f"steady one-way pull, which is what commit 6f0f368 measured")
     else:
-        print(f"[Pick]     >> no kinematically driven corner in any live tet: "
-              f"the steady pull is not coming from a slaved neighbour")
-    print(f"[Pick]     >> {n_orig_verts} of {4 * min(len(lrows), 8)} corners "
-          f"across these tets are ORIG: the fewer, the further this vertex is "
-          f"from any real mesh")
+        _clean.append('no slaved corner')
+    _clean.append(f"{n_orig_verts}/{4 * min(len(lrows), 8)} corners ORIG")
+    print(f"[Pick]     >> attachment: {', '.join(_clean)}")
 
 
 def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
@@ -897,6 +1069,8 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
         print(f"[Pick] support diagnostic skipped ({_e})")
 
     print(f"[Pick] Per-vertex state:")
+    _patch_seen = {}        # cluster key -> the vert that already reported it
+    _dump_notes = set()     # session-wide notes already said once this dump
     for v in sorted(vert_indices):
         if v >= sim.n_verts:
             print(f"[Pick]   vert {v}: outside active range (render-only dup?)")
@@ -927,19 +1101,42 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
             _ratio = (_m_nb / m) if m > 0.0 else float('inf')
             _over = (_vol_at[v] / _floor) if _floor > 0.0 else float('inf')
             _k = float(_dK[v]) if _dK is not None else float('nan')
+            # One line. The mass ratio used to have its own, and the
+            # orphan-floor multiple is only interesting when it is small, so
+            # it is shown only when the vertex is within 100x of the floor.
+            _fl = (f" floor_x{_over:.0f}" if _over < 100.0 else "")
             print(f"[Pick]     support: live_tets={int(_n_live_at[v])} "
                   f"inert_tets={int(_n_inert_at[v])} "
-                  f"live_vol={_vol_at[v]:.3e} (orphan_floor={_floor:.3e}, "
-                  f"{_over:.0f}x above it) diag_K={_k:.3e}")
-            print(f"[Pick]     support: neighbour median mass={_m_nb:.4e} -> "
-                  f"equal force accelerates this vert {_ratio:.1f}x harder "
-                  f"than its neighbours")
+                  f"live_vol={_vol_at[v]:.3e}{_fl} diag_K={_k:.3e} "
+                  f"mass {_ratio:.1f}x lighter than nbr median")
             # Directional support. Every line above this one is a scalar and
             # so cannot distinguish "weakly held" from "free about one axis".
             try:
+                # The impulse this vertex was actually given, and how far it
+                # has actually gone, so the stiffness can be tested against
+                # the symptom instead of read on its own.
+                _vopen, _idir, _odisp = None, None, None
+                _mth = getattr(comp, 'method', None)
+                _prm = getattr(_mth, '_params', None)
+                if isinstance(_prm, dict):
+                    _vopen = float(_prm.get('opening_speed', 0.0) or 0.0)
+                _idir = cut_normal
+                # An INTER or seam-DUP vertex is BORN on the cut plane, so its
+                # distance from that plane is its displacement since the cut.
+                # It includes any bulk motion of the half it sits on, which is
+                # what the well-supported control vertex is for.
+                if (cut_normal is not None and cut_origin is not None
+                        and n_orig is not None and int(v) >= int(n_orig)):
+                    _cn = cut_normal.astype(np.float64)
+                    _nn = float(np.linalg.norm(_cn))
+                    if _nn > 1e-12:
+                        _odisp = abs(float(np.dot(
+                            pos[v].astype(np.float64)
+                            - cut_origin.astype(np.float64), _cn / _nn)))
                 _report_hinge(sim, int(v), m, fx,
                               float(getattr(comp, 'time_step', 0.01)),
-                              pos, _nb)
+                              pos, _nb, v_open=_vopen, impulse_dir=_idir,
+                              observed_disp=_odisp)
             except Exception as _e:
                 print(f"[Pick]     hinge: measurement skipped ({_e})")
 
@@ -959,24 +1156,38 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
                     _tan = float(np.linalg.norm(_dv - _nd * cut_normal))
                     _al = (f"  along cut normal={_nd:+.4f} "
                            f"in-plane={_tan:.4f}")
-                print(f"[Pick]     drift: v - mean(live nbr v) = "
-                      f"({_dv[0]:+.4f}, {_dv[1]:+.4f}, {_dv[2]:+.4f}) "
-                      f"|{_s:.4f}| = {_rel:.1f}x the neighbourhood speed"
-                      f"{_al}")
+                # Only worth a line when it is non-zero. On a settled mesh
+                # every vertex prints +0.0000 and the line is pure noise; the
+                # interesting case is a vertex moving against its own
+                # neighbourhood.
+                if _s > 1e-4:
+                    print(f"[Pick]     drift: v - mean(live nbr v) = "
+                          f"({_dv[0]:+.4f}, {_dv[1]:+.4f}, {_dv[2]:+.4f}) "
+                          f"|{_s:.4f}| = {_rel:.1f}x the neighbourhood speed"
+                          f"{_al}")
 
             # Where a normal-aligned push would have to come from.
             try:
-                _report_opening(comp, int(v), cut_normal, vv)
+                _report_opening(comp, int(v), cut_normal, vv,
+                                notes=_dump_notes)
             except Exception as _e:
                 print(f"[Pick]     opening: report skipped ({_e})")
 
-            # And what is still physically attached to it, by side.
-            try:
-                _report_live_tets(comp, int(v), sup, n_orig, n_split, pos,
-                                  cut_normal, cut_origin,
-                                  orphan_map=orphan_map, fixed=fixed)
-            except Exception as _e:
-                print(f"[Pick]     live tets: report skipped ({_e})")
+            # And what is still physically attached to it, by side. Two lines
+            # per tet, so a well-supported vertex spends twenty lines proving
+            # it is fine. The listing exists to show WHICH elements are left
+            # when few are, which is the only case it informs; above the
+            # threshold the support line and the anisotropy already said it.
+            if int(_n_live_at[v]) <= 6:
+                try:
+                    _report_live_tets(comp, int(v), sup, n_orig, n_split, pos,
+                                      cut_normal, cut_origin,
+                                      orphan_map=orphan_map, fixed=fixed)
+                except Exception as _e:
+                    print(f"[Pick]     live tets: report skipped ({_e})")
+            else:
+                print(f"[Pick]     live tets: {int(_n_live_at[v])}, not "
+                      f"listed (well supported)")
 
             # Collective modes, but only for the weakly held verts that are
             # actually suspects: a well-supported vert pulls in a 20-vertex
@@ -986,7 +1197,7 @@ def _dump_vertex_states(comp, vert_indices, n_orig=None, n_split=None):
                     _report_patch_modes(
                         comp, int(v), sup, pos, mass, fixed,
                         float(getattr(comp, 'time_step', 0.01)),
-                        n_orig, n_split)
+                        n_orig, n_split, seen=_patch_seen)
                 except Exception as _e:
                     print(f"[Pick]     patch modes: skipped ({_e})")
             else:

@@ -143,6 +143,7 @@ class TaichiSimulationComponent(Component):
                  spring_damping:     float = 0.0,
                  blade_travel_dir:   list  = None,
                  blade_speed:        float = 0.5,
+                 blade_dt_clamp:     float = 0.05,
                  split_disc_verts:   bool  = True,
                  opening_ramp_frames: int  = 20,
                  method_instance             = None):
@@ -185,6 +186,12 @@ class TaichiSimulationComponent(Component):
         self.blade_travel_dir  = blade_travel_dir if blade_travel_dir is not None \
                                   else [1.0, 0.0, 0.0]
         self.blade_speed       = float(blade_speed)
+        # Upper bound in seconds on how much wall time ONE frame may hand the
+        # blade. The blade is wall-clock paced and the solver is fixed-step,
+        # so without this a single stall completes the whole sweep in one
+        # step. 0 disables the clamp and restores that behaviour for
+        # comparison. See the clamp in _advance_progressive_blade.
+        self.blade_dt_clamp    = float(blade_dt_clamp)
         self.blade_is_active   = False
         self.blade_initialized = False
         self.blade_travel      = 0.0  # current distance traveled along blade_travel_dir
@@ -1841,7 +1848,29 @@ def _advance_progressive_blade(comp: TaichiSimulationComponent,
             comp._blade_dropped = getattr(comp, '_blade_dropped', 0.0) + _gap
     comp._blade_last_t = _now
 
-    comp.blade_travel += comp.blade_speed * float(dt)
+    # CLAMP THE BLADE'S dt. The blade is paced by wall-clock `ts` while the
+    # solver advances by a fixed comp.time_step, so any frame that takes a
+    # long time hands the blade that whole duration at once. The island
+    # connectivity pass is the reproducible case: it runs at the FIRST blade
+    # advance, stalls for a second or more, and that single frame then moves
+    # the cursor past every seam pair, so the whole cut breaks and takes its
+    # opening impulse inside one 0.01 s step. A shader compile, a GC pause or
+    # a dragged window does the same thing.
+    #
+    # The clamp bounds how far ONE frame may carry the blade. Normal frames
+    # are untouched, so the sweep stays paced by real time, which is what the
+    # thesis documents for the interactive path. Frame-locking the blade
+    # instead would change that pacing and the sweep duration with it.
+    _dt_blade = float(dt)
+    _dt_cap = float(getattr(comp, 'blade_dt_clamp', 0.0) or 0.0)
+    if _dt_cap > 0.0 and _dt_blade > _dt_cap:
+        # Say so. A silent clamp turns "the blade is behind where wall time
+        # says it should be" into an unexplained discrepancy later.
+        print(f"[Blade] frame took {_dt_blade * 1e3:.0f} ms; blade advance "
+              f"clamped to {_dt_cap * 1e3:.0f} ms so one hitch does not "
+              f"complete the sweep in a single step")
+        _dt_blade = _dt_cap
+    comp.blade_travel += comp.blade_speed * _dt_blade
 
     # --- Break springs behind the cursor ---
     # Check first_break before advance_blade() updates the broken flags.

@@ -99,12 +99,29 @@ def main():
     parser.add_argument('--seed', type=int, default=5,
                         help='RNG seed for cut plane ANGLES (default: 5)')
     parser.add_argument('--auto-cut', action='store_true', default=False,
-                        help='Explosion repro harness: fire NUM_CUTS cuts '
-                             'automatically. Angles from --seed (unchanged); the '
-                             'per-cut frame delay from a SEPARATE --timing-seed.')
+                        help='Explosion repro harness: fire --auto-cut-num '
+                             'cuts automatically. Angles from --seed '
+                             '(unchanged); the per-cut frame delay from a '
+                             'SEPARATE --timing-seed.')
+    # Was a hardcoded NUM_CUTS = 3. A defect that shows on the FIRST cut is
+    # cheaper and cleaner to study one cut at a time: later cuts move the
+    # vertex indices, so a pick taken after cut 3 cannot be compared with one
+    # taken after cut 1. Default unchanged, so the repro harness behaves as
+    # before unless this is passed.
+    parser.add_argument('--auto-cut-num', dest='auto_cut_num', type=int,
+                        default=3,
+                        help='How many automatic cuts to fire (default: 3). '
+                             'Use 1 to study a defect that appears on the '
+                             'first cut without later cuts renumbering the '
+                             'vertices under a pick.')
+    parser.add_argument('--auto-cut-max-delay', dest='auto_cut_max_delay',
+                        type=int, default=40,
+                        help='Upper bound in frames on the random delay '
+                             'before each automatic cut (default: 40).')
     parser.add_argument('--timing-seed', type=int, default=0,
                         help='Seed for the auto-cut TIMING rng (delay before each '
-                             'cut, [0,40] frames). Bump until a run explodes.')
+                             'cut, [0,--auto-cut-max-delay] frames). Bump until '
+                             'a run explodes.')
     parser.add_argument('--force-trace', action='store_true', default=False,
                         help='Debug: trace every force-manip site and report the '
                              'FIRST one each frame that makes forces/velocities/'
@@ -370,6 +387,84 @@ def main():
                              'problem: implicit Euler with an inconsistent '
                              'Jacobian is not unconditionally stable, but it '
                              'does behave better at smaller dt.')
+    # Both of these were hardcoded in the params block below, which made the
+    # one experiment that separates the two explanations of a caving wound
+    # face impossible to run. The opening impulse is a VELOCITY ADDED to every
+    # newly broken seam vertex, the same amount for each, with no regard for
+    # how much support that vertex has left after the sliver cull. With a ramp
+    # it is added once per frame for ramp_frames frames, on top of whatever
+    # velocity the vertex then has.
+    #
+    #   If a dent is one excursion against a weak stiffness, its depth follows
+    #   the TOTAL impulse and barely moves when the same total is split into
+    #   more frames.
+    #   If it is a ratchet, each frame's addition re-excites a vertex the
+    #   material could not arrest, and the depth grows with the frame count at
+    #   fixed speed.
+    #
+    # So vary one against the other and read the dent:
+    #   --opening-speed 5 --opening-ramp-frames 1
+    #   --opening-speed 5 --opening-ramp-frames 20   (the old hardcoded pair)
+    #   --opening-speed 5 --opening-ramp-frames 60
+    # OFF by default: it changes the cut topology, so it stays opt-in until
+    # the [CutShape] audit says it earns its place.
+    parser.add_argument('--snap-tol', dest='snap_tol', type=float, default=0.0,
+                        help='Snap an edge-plane crossing onto an existing '
+                             'vertex when that vertex lies within this many '
+                             'MEDIAN TET EDGE LENGTHS of the cut plane (try '
+                             '0.1; 0 = off, the default). The test is on the '
+                             'distance to the plane, as in Steinemann et al. '
+                             'and Nienhuys, not on a fraction of the edge: a '
+                             'long edge nearly parallel to the plane passes a '
+                             'fractional test with its endpoint far off the '
+                             'plane. Scaling by the median edge keeps the '
+                             'number mesh-independent; the realised world '
+                             'distance is printed. Stops needle sub-tets being '
+                             'created rather than culling them after, which a '
+                             'VOLUME threshold cannot do: a needle has MORE '
+                             'volume than a regular tet, not less. Vertices of '
+                             'the original boundary surface are never snapped, '
+                             'so the cut rim and its slivers stay exactly as '
+                             'the plane cuts them and the silhouette does not '
+                             'move; only the interior of the wound surface '
+                             'changes.')
+    parser.add_argument('--no-snap-move', dest='snap_move',
+                        action='store_false', default=True,
+                        help='Leave a snapped vertex where it is instead of '
+                             'projecting it onto the cut plane. Only has an '
+                             'effect with --snap-tol. The projection is the '
+                             'second half of the algorithm (Steinemann et al. '
+                             'move the vertex onto the cutting surface; '
+                             'Nienhuys projects it orthogonally onto the '
+                             'scalpel path) and without it the wound surface '
+                             'is not planar: measured on the bunny, 333 of '
+                             '3253 wound faces tilt over a degree and the '
+                             'worst stands 84 degrees off the cut plane. This '
+                             'flag exists to A/B that, since the only vertices '
+                             'moved are interior ones.')
+    parser.add_argument('--blade-dt-clamp', dest='blade_dt_clamp', type=float,
+                        default=0.05,
+                        help='Upper bound in seconds on how much wall time one '
+                             'frame may hand the blade (default: 0.05). The '
+                             'blade is wall-clock paced while the solver is '
+                             'fixed-step, so without this a single stall, for '
+                             'instance the --island-reconnect connectivity '
+                             'pass at the first blade advance, moves the '
+                             'cursor past every seam pair and the whole cut '
+                             'breaks in one step. 0 disables it.')
+    parser.add_argument('--opening-speed', dest='opening_speed', type=float,
+                        default=5.0,
+                        help='Velocity in m/s added to each seam vertex when '
+                             'its cutting spring breaks (default: 5.0). Set 0 '
+                             'to break the springs and add nothing, which '
+                             'leaves the mesh as it was before the cut.')
+    parser.add_argument('--opening-ramp-frames', dest='opening_ramp_frames',
+                        type=int, default=20,
+                        help='Spread the opening velocity over this many '
+                             'frames (default: 20), adding speed/frames each '
+                             'frame. 1 applies it all in one go. Vary it '
+                             'against --opening-speed to tell one excursion '
+                             'from a ratchet.')
     parser.add_argument('--cg_iters', type=int, default=20,
                         help='CG solver iterations (default: 20; increase for larger/stiffer meshes)')
     parser.add_argument('--tet_scale', type=float, default=1.0,
@@ -594,14 +689,15 @@ def main():
         damping               = 2.0,
         total_mass            = 100.0,
         gravity               = [0.0, 0.0, 0.0],
-        opening_speed         = 5.0,
+        opening_speed         = args.opening_speed,
         poke_speed            = 2.0,
         v_max                 = args.v_max,
         spring_damping        = 0.0,
         blade_travel_dir      = blade_dir.tolist(),
         blade_speed           = 0.5,
+        blade_dt_clamp        = args.blade_dt_clamp,
         split_disc_verts      = True,
-        opening_ramp_frames   = 20,
+        opening_ramp_frames   = args.opening_ramp_frames,
         method_instance       = FEMMethod(cg_iters=args.cg_iters, sliver_vol_threshold=1e-5,
                                           progressive_cut=True,
                                           # --resident-sliver-bake: keep slivers
@@ -633,6 +729,8 @@ def main():
         'corotational_tangent': args.corotational_tangent,
         'tangent_psd':       args.tangent_psd,
         'cut_vertex_gate':   args.cut_vertex_gate,
+        'snap_tol':          args.snap_tol,
+        'snap_move':         args.snap_move,
         'island_reconnect':  args.island_reconnect,
         'adaptive_substeps': args.adaptive_substeps,
         'osc_threshold':     args.osc_threshold,
@@ -662,10 +760,11 @@ def main():
 
     # Automatic cut driver (explosion repro harness). Angles use `rng` (--seed,
     # unchanged) via _regen_plane; timing uses a SEPARATE seeded rng so bumping
-    # --timing-seed explores different pre-cut physics states. NUM_CUTS and the
-    # max delay are constants for now.
-    NUM_CUTS = 3
-    DELAY_MAX_FRAMES = 40
+    # --timing-seed explores different pre-cut physics states. The cut count
+    # and max delay were constants; they are now --auto-cut-num and
+    # --auto-cut-max-delay, with the same defaults.
+    NUM_CUTS = int(args.auto_cut_num)
+    DELAY_MAX_FRAMES = int(args.auto_cut_max_delay)
     taichi_comp.auto_cut_enabled   = args.auto_cut
     taichi_comp.auto_cut_rng       = np.random.default_rng(args.timing_seed)
     taichi_comp.auto_cut_num       = NUM_CUTS

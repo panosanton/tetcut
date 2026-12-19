@@ -199,7 +199,9 @@ def _split_crossed_tets(tetrahedra: np.ndarray,
                          positions:  np.ndarray,
                          signed_dist: np.ndarray,
                          surface_tet_indices: set = None,
-                         split_mask: np.ndarray = None):
+                         split_mask: np.ndarray = None,
+                         snap_dist: float = 0.0,
+                         surface_verts: np.ndarray = None):
     """
     Split tetrahedra that straddle the cut plane by inserting new vertices
     exactly at edge-plane intersections.
@@ -241,6 +243,7 @@ def _split_crossed_tets(tetrahedra: np.ndarray,
     unsplit_list:  list = []   # crossing tets deferred by split_mask (Phase 1b)
     unsplit_parent: list = []
     phantom_above_face_keys: set = set()
+    snap_stats: dict = {'n': 0, 'verts': set(), 'held': 0}
 
     tet_dists  = signed_dist[tetrahedra]
     above_mask = np.all(tet_dists >= 0, axis=1)
@@ -257,6 +260,57 @@ def _split_crossed_tets(tetrahedra: np.ndarray,
         if key not in edge_cache:
             di, dj = float(signed_dist[vi]), float(signed_dist[vj])
             t      = di / (di - dj)
+            # SNAP. A crossing that lands a hair from an endpoint inserts a
+            # vertex on top of one that already exists, and the sub-tets built
+            # on it are needles: not small in VOLUME, so the sliver cull never
+            # sees them, but badly shaped, which is what makes a mesh of big
+            # tets with a few needles deform awkwardly. Reusing the endpoint
+            # instead stops them being created.
+            #
+            # The cache is keyed by edge, so every tet sharing this edge gets
+            # the same answer and the topology stays consistent.
+            #
+            # THE TEST IS A DISTANCE TO THE PLANE, NOT A FRACTION OF THE EDGE.
+            # It used to be `t <= tol or t >= 1 - tol`, a fraction of the edge
+            # parameter, and that is the wrong quantity. Both Steinemann et
+            # al. and Nienhuys compare the vertex's distance to the cutting
+            # surface. The two differ exactly where it costs most: a long edge
+            # lying nearly parallel to the plane passes a fractional test while
+            # its endpoint sits far off the plane, which is the largest
+            # possible displacement. Since |di| and |dj| ARE those distances,
+            # the honest test is on them. snap_dist is absolute, in world
+            # units; the caller derives it from the mesh so the knob stays
+            # dimensionless.
+            #
+            # THE GATE IS ON THE VERTEX, NOT THE EDGE. It used to hold back any
+            # edge belonging to a boundary face, which is not the same set as
+            # "edges that can reach a surface vertex": a chord running through
+            # the interior between two surface vertices belongs to no boundary
+            # face, so it snapped, and on the bunny a third of all snap targets
+            # were reached that way. A surface vertex must never be snapped,
+            # because the cut surface it would then sit on is the outside of
+            # the model: that is where the cut meets the air, and its detail,
+            # slivers included, is wanted exactly as the plane cuts it. Gating
+            # on the target subsumes the old edge rule, since a boundary face's
+            # edge has two surface endpoints and neither can now be chosen, and
+            # it keeps the snap out of the rim-keyed rendering paths (disc
+            # split, CollarFilter) more strongly than before: an interior
+            # vertex belongs to no boundary face at all.
+            if snap_dist > 0.0:
+                # di and dj have opposite signs across a crossed edge, so the
+                # smaller magnitude is the nearer endpoint.
+                hit = int(vi) if abs(di) <= abs(dj) else int(vj)
+                if min(abs(di), abs(dj)) <= snap_dist:
+                    if surface_verts is not None and surface_verts[hit]:
+                        snap_stats['held'] += 1
+                    else:
+                        snap_stats['n'] += 1
+                        snap_stats['verts'].add(hit)
+                        # No new vertex and no inter_data row: downstream code
+                        # counts INTER vertices from that list.
+                        edge_cache[key] = (hit, vi, vj,
+                                           0.0 if hit == vi else 1.0)
+                        return hit
             pos    = positions[vi] * (1.0 - t) + positions[vj] * t
             nid    = len(ext_positions)
             ext_positions.append(pos.astype(np.float32))
@@ -334,6 +388,46 @@ def _split_crossed_tets(tetrahedra: np.ndarray,
                     [a0,a1,p00],[a0,a1,p11],
                 ])
 
+    # A snap collapses an edge of the template, so any sub-tet that named both
+    # the endpoint and the crossing on that edge now names the same vertex
+    # twice and has exactly zero volume. Those rows are dropped here rather
+    # than left for the volume cull: the cull runs on the END state and is
+    # tuned to a threshold, while these are degenerate by construction and
+    # would make _init_tet_data invert a singular rest shape.
+    #
+    # The parent lists are appended in lockstep with the tet lists, so they
+    # are filtered with the same mask or every parent after the first drop
+    # points at the wrong pristine tet.
+    if snap_stats['n'] > 0:
+        def _drop_degenerate(rows, parents, side):
+            if not rows:
+                return rows, parents
+            arr = np.asarray(rows, dtype=np.int64)
+            # A row is degenerate iff it names a vertex twice. Sorting each row
+            # puts any repeat in adjacent columns, so the whole test is one
+            # comparison. The obvious `len(set(row)) == 4` per row is a Python
+            # loop building a set per element: 127 ms per 60k rows against 6 ms
+            # vectorised, over every sub-tet of every split tet.
+            _s = np.sort(arr, axis=1)
+            keep = (_s[:, 1:] != _s[:, :-1]).all(axis=1)
+            n_drop = int((~keep).sum())
+            if n_drop:
+                print(f"[Snap] dropped {n_drop} degenerate {side} sub-tet(s) "
+                      f"collapsed by snapping", flush=True)
+            return ([rows[i] for i in np.where(keep)[0]],
+                    [parents[i] for i in np.where(keep)[0]])
+
+        above_list, above_parent = _drop_degenerate(
+            above_list, above_parent, 'above')
+        below_list, below_parent = _drop_degenerate(
+            below_list, below_parent, 'below')
+    if snap_stats['n'] > 0 or snap_stats['held'] > 0:
+        print(f"[Snap] {snap_stats['n']} crossing(s) snapped onto "
+              f"{len(snap_stats['verts'])} interior vertices within "
+              f"{snap_dist:.5f} of the plane; {snap_stats['held']} crossing(s) "
+              f"were close enough but landed on a SURFACE vertex and were "
+              f"held back, so the model's outside is untouched", flush=True)
+
     new_pos       = np.array(ext_positions, dtype=np.float32)
     above_cross   = (np.array(above_list, dtype=np.int32)
                      if above_list else np.zeros((0, 4), dtype=np.int32))
@@ -357,8 +451,15 @@ def _split_crossed_tets(tetrahedra: np.ndarray,
     ])
     unsplit_parent_arr = np.asarray(unsplit_parent, dtype=np.int32)
 
+    # snapped_verts is what the caller projects onto the cut plane. It is
+    # returned rather than moved here because the split's own classification
+    # reads signed_dist, which is computed once from the ORIGINAL positions:
+    # moving a vertex mid-split would leave the geometry and the topology
+    # disagreeing about which side it is on.
     return (new_pos, above_arr, below_arr, inter_data, phantom_above_face_keys,
-            unsplit_cross, above_parent_arr, below_parent_arr, unsplit_parent_arr)
+            unsplit_cross, above_parent_arr, below_parent_arr,
+            unsplit_parent_arr,
+            np.array(sorted(snap_stats['verts']), dtype=np.int32))
 
 
 def _cut_topology_physics(
@@ -373,7 +474,9 @@ def _cut_topology_physics(
         normal:          np.ndarray,
         build_simulator: bool = True,
         blade_dir:       np.ndarray = None,
-        split_mask:      np.ndarray = None):
+        split_mask:      np.ndarray = None,
+        snap_tol:        float = 0.0,
+        snap_move:       bool  = True):
     """
     Pure topology-change computation — no Component dependency.
 
@@ -409,6 +512,54 @@ def _cut_topology_physics(
     # boundary-face mask directly gives the set of tets with a surface face.
     _bnd_mask        = (_cnt == 1)[_inv]
     surface_tet_set  = set(int(t) for t in np.unique(np.where(_bnd_mask)[0] // 4))
+
+    # --- Surface VERTEX mask, and the snap's absolute distance ---
+    #
+    # THE GATE IS ON THE VERTEX. An earlier version held back any edge
+    # belonging to a boundary face. That protects edges ALONG the surface but
+    # not the vertices ON it: a chord through the interior joining two surface
+    # vertices is an edge of no boundary face, so it snapped, and its target
+    # was a surface vertex. Measured on the bunny with a plane through the
+    # centroid, 37 of 109 snap targets were surface vertices and every one was
+    # reached that way. The mask is what iv() gates on, and it subsumes the
+    # edge rule: both endpoints of a boundary face's edge are in it.
+    #
+    # THE THRESHOLD IS AN ABSOLUTE DISTANCE, because that is the quantity the
+    # literature compares and a fraction of the edge is not. snap_tol stays
+    # dimensionless for the caller and is scaled here by the median tet edge
+    # length, so the same number means the same thing on any mesh. The median
+    # is taken over edge INSTANCES rather than distinct edges: an interior edge
+    # is then counted once per incident tet, which weights by valence, and a
+    # median is robust to that while np.unique over 6 * n_tets rows is not
+    # free on a 170k-element mesh.
+    #
+    # AND IT IS SAMPLED. The median over all 1,022,544 of the bunny's edge
+    # instances measured 109 ms, and unlike the rest of this function that cost
+    # does NOT shrink with split_mask: the setup_cut call, which splits nothing
+    # at all in progressive mode, paid it in full. The function runs twice per
+    # cut, once from setup_cut and once from the lazy full precompute, so that
+    # was about 220 ms added to the cut's own lag spike. A strided sample of at
+    # most 50k instances is within noise of the true median for a threshold
+    # scale, and the stride is deterministic so the same mesh always gives the
+    # same tolerance. Meshes below the cap are unsampled, so the small tests
+    # are unaffected.
+    if snap_tol > 0.0:
+        _bf = all_orig_s[_bnd_mask]
+        surface_vert_mask = np.zeros(len(positions), dtype=bool)
+        surface_vert_mask[np.unique(_bf)] = True
+        _ep = np.asarray([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]])
+        _ev = current_tets[:, _ep].reshape(-1, 2)
+        _stride = max(1, len(_ev) // 50000)
+        _ev = _ev[::_stride]
+        _med_edge = float(np.median(np.linalg.norm(
+            positions[_ev[:, 1]] - positions[_ev[:, 0]], axis=1)))
+        snap_dist = float(snap_tol) * _med_edge
+        _log(f"[Cut] snap: {int(surface_vert_mask.sum())} surface vertices "
+             f"held back; tol {snap_tol:.3f} x median edge {_med_edge:.5f} "
+             f"= {snap_dist:.5f} world units from the plane")
+    else:
+        surface_vert_mask = None
+        snap_dist = 0.0
     _log(f"[Cut] {len(surface_tet_set)} surface tets, "
           f"{len(current_tets) - len(surface_tet_set)} interior tets")
 
@@ -467,10 +618,12 @@ def _cut_topology_physics(
     # --- Tet splitting ---
     (split_pos, above_tets, below_tets, inter_data,
      phantom_above_face_keys, unsplit_cross,
-     above_parent, below_parent, unsplit_parent) = \
+     above_parent, below_parent, unsplit_parent, snapped_verts) = \
         _split_crossed_tets(current_tets, positions, signed_dist_split,
                             surface_tet_indices=surface_tet_set,
-                            split_mask=split_mask)
+                            split_mask=split_mask,
+                            snap_dist=snap_dist,
+                            surface_verts=surface_vert_mask)
 
     n_split = len(split_pos)
     n_inter = n_split - n_orig
@@ -508,6 +661,62 @@ def _cut_topology_physics(
             _log(f"[Cut] Snapped {int(close.sum())} near-plane rim vertices "
                   f"(threshold {snap_eps:.2e})")
 
+    # --- THE MOVE: project snapped vertices onto the cut plane ---
+    #
+    # Reusing an endpoint instead of inserting a crossing is only half of the
+    # algorithm. Steinemann et al. "moves this vertex onto the cutting
+    # surface"; Nienhuys, section 3.2, "nodes are repositioned by projecting
+    # them orthogonally onto the scalpel path". Reusing it in place leaves it
+    # off the plane by its own distance, so the wound surface is not planar.
+    #
+    # That is not a cosmetic difference. Measured on the bunny before this
+    # block existed: with snapping off the wound surface is flat to 0.5
+    # degrees, and with snapping on 333 of 3253 wound faces tilted more than a
+    # degree, 66 more than five, and the worst stood 84 degrees off the cut
+    # plane. The tilt is the offset over the face's IN-PLANE extent, not over
+    # a typical edge, so the vertices that hurt are the ones whose wound
+    # neighbours are already close together: a small offset levers them into a
+    # fin.
+    #
+    # NOTHING ON THE OUTSIDE MOVES. Every vertex here cleared the surface gate
+    # in iv(), so it is interior to the original mesh by construction and no
+    # boundary face names it. The assert states that rather than trusting it,
+    # because the one way this block could dent the silhouette is if that gate
+    # regressed, and the block above is the standing evidence that moving
+    # structural surface vertices produces the spike artifact.
+    #
+    # THE DISPLACEMENT IS READ OFF split_pos, NOT OFF signed_dist, so that the
+    # projection is idempotent. signed_dist was computed once from the input
+    # positions, and the rim-snap block above has already moved some vertices
+    # since. The two sets are not disjoint: a vertex can be the snap target of
+    # one crossed edge while another crossed edge through it inserts a real
+    # crossing, which puts it in rim_set. Subtracting the stale signed_dist
+    # then moves such a vertex TWICE, landing it the same distance past the
+    # plane on the other side. That is not hypothetical; it left a residual of
+    # 1.2e-03 on the bunny, exactly the rim snap's own threshold, until this
+    # was read from the current position instead.
+    #
+    # Reading the live offset also means the true geometric distance is used
+    # rather than the SoS-perturbed classification signal, which would leave
+    # the vertex a hair off the plane: the defect this block exists to remove.
+    if snap_tol > 0.0 and snap_move and len(snapped_verts) > 0:
+        _sv = np.asarray(snapped_verts, dtype=np.int64)
+        assert surface_vert_mask is not None and \
+            not bool(surface_vert_mask[_sv].any()), \
+            "the snap's surface gate let a boundary vertex through; moving " \
+            "it would change the model's outside"
+        _d_now = (split_pos[_sv] - origin) @ normal
+        _before = np.abs(_d_now)
+        split_pos[_sv] -= _d_now[:, np.newaxis] * normal
+        _after = np.abs((split_pos[_sv] - origin) @ normal)
+        _log(f"[Cut] move: {len(_sv)} snapped interior vertices projected "
+             f"onto the cut plane, by up to {_before.max():.5f} "
+             f"(median {np.median(_before):.5f}); residual off-plane "
+             f"{_after.max():.2e}")
+    elif snap_tol > 0.0 and not snap_move and len(snapped_verts) > 0:
+        _log(f"[Cut] move DISABLED: {len(snapped_verts)} snapped vertices "
+             f"left off the plane, so the wound surface is not planar")
+
     # --- Extend per-vertex arrays ---
     split_vel   = np.zeros((n_split, 3), dtype=np.float32)
     split_mass  = np.zeros(n_split,      dtype=np.float32)
@@ -526,7 +735,22 @@ def _cut_topology_physics(
     # every ORIG is classified into exactly one half and never needs duping.
     _shared_all   = np.intersect1d(above_tets.ravel(), below_tets.ravel(),
                                    assume_unique=False)
-    shared_list   = [int(v) for v in _shared_all[_shared_all >= n_orig]]
+    # The >= n_orig filter below rests on the SoS invariant quoted above: no
+    # ORIG sits on the plane, so no ORIG is in both halves. SNAPPING BREAKS
+    # THAT. A crossing snapped onto an original vertex puts that vertex into
+    # the below half while its own uncrossed tets keep it in the above half,
+    # and filtering it out here would leave it undoubled, welding the two
+    # halves together at that point with nothing reporting it. So with
+    # snapping on, every shared vertex is duplicated, ORIG included.
+    if snap_tol > 0.0:
+        shared_list = [int(v) for v in _shared_all]
+        _n_orig_shared = sum(1 for v in shared_list if v < n_orig)
+        if _n_orig_shared:
+            _log(f"[Cut] {_n_orig_shared} ORIGINAL vertices are shared "
+                 f"between the halves because a crossing snapped onto them, "
+                 f"and are being duplicated with the seam")
+    else:
+        shared_list = [int(v) for v in _shared_all[_shared_all >= n_orig]]
     n_shared      = len(shared_list)
     _log(f"[Cut] Duplicating {n_shared} seam vertices")
 
@@ -553,7 +777,9 @@ def _cut_topology_physics(
     # Explicit +1 / -1 tag stamped at cut time so downstream code (FEM orphan
     # master picking, wound-face classification, etc.) does not have to
     # re-query sign((pos - origin) . normal) later. The SoS pass ensures
-    # every ORIG has a nonzero signed_dist_split, so the sign is unambiguous.
+    # every ORIG has a nonzero signed_dist_split, so the sign is unambiguous
+    # WHILE NO ORIG IS SHARED. Snapping breaks that, and the block below
+    # relabels by half membership when snapping is on.
     #   [0, n_orig)         ORIG   -> +1 or -1 from signed_dist_split sign
     #   [n_orig, n_split)   INTER  -> +1 (stays with above half after remap)
     #   [n_split, end)      DUP    -> -1 (below-half copy by construction)
@@ -561,6 +787,56 @@ def _cut_topology_physics(
     side_label[:n_orig]            = np.where(signed_dist_split >= 0, 1, -1).astype(np.int8)
     side_label[n_orig:n_split]     = 1
     side_label[n_split:]           = -1
+
+    # SNAPPED ORIGINALS BELONG TO THE ABOVE HALF, whatever their sign says.
+    #
+    # The sign rule above is sound only while no ORIG is shared, which is the
+    # SoS invariant. Snapping breaks it, and it breaks it precisely for the
+    # vertices whose sign is least meaningful: a crossing is snapped because
+    # its nearer endpoint sits within snap_dist of the plane, so that endpoint
+    # is a hair from the plane by the test's own definition.
+    #
+    # The failure is not subtle. `remap` is applied to below_tets ONLY, so
+    # after it every shared vertex appears in the above half and its
+    # duplicate carries the below half -- which is exactly why INTER verts
+    # are hard-labelled +1 two lines up. When a crossing snaps to the BELOW
+    # endpoint, the above template takes that below
+    # vertex directly, so the above half ends up holding a vertex labelled
+    # -1. Orphan master picking reads this label, finds a below master for an
+    # above vertex, and drives it across the plane: above verts stuck on the
+    # below half.
+    #
+    # The mirror case has the same defect reversed: a crossing snapped to the
+    # ABOVE endpoint collapses that vertex's above sub-tets, and if it had no
+    # other above elements it ends up used only in the below half while still
+    # labelled +1. Patching one direction would have left that one.
+    #
+    # So with snapping on, every ORIG is labelled by WHICH HALF ACTUALLY USES
+    # IT after the remap, which is what the label means. The remap moves
+    # shared vertices out of the below half, so the two sets are disjoint for
+    # them; a vertex in neither (every one of its elements collapsed) keeps
+    # its sign, since there is nothing better to say.
+    if snap_tol > 0.0:
+        _in_above = np.zeros(n_orig, dtype=bool)
+        _in_below = np.zeros(n_orig, dtype=bool)
+        _a = above_tets.ravel()
+        _b = new_below_tets.ravel()
+        _a = _a[_a < n_orig]
+        _b = _b[_b < n_orig]
+        _in_above[_a] = True
+        _in_below[_b] = True
+        _new = side_label[:n_orig].copy()
+        _new[_in_above & ~_in_below] = 1
+        _new[_in_below & ~_in_above] = -1
+        _changed = int((_new != side_label[:n_orig]).sum())
+        _both = int((_in_above & _in_below).sum())
+        side_label[:n_orig] = _new
+        if _changed or _both:
+            _log(f"[Cut] side_label: {_changed} ORIG vertices relabelled from "
+                 f"their sign to the half that actually uses them"
+                 + (f"; {_both} are still in BOTH halves after the remap, "
+                    f"which should not happen and means they were not "
+                    f"duplicated" if _both else ""))
 
     # --- Rebuild simulator (skipped when caller is FEM and only wants topology) ---
     if build_simulator:

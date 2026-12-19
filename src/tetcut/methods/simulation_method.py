@@ -1922,6 +1922,8 @@ class FEMMethod(SimulationMethod):
             build_simulator=False,  # FEM discards new_sim; skip the build cost
             blade_dir=blade_dir,
             split_mask=_initial_mask,
+            snap_tol=float(self._params.get('snap_tol', 0.0) or 0.0),
+            snap_move=bool(self._params.get('snap_move', True)),
         )
         if result is None:
             return False
@@ -2212,6 +2214,16 @@ class FEMMethod(SimulationMethod):
                 below_np = np.array([p['v_below'] for p in newly_broken], dtype=np.int32)
                 self._simulator._add_vel_scalar(above_np,  float(dv[0]),  float(dv[1]),  float(dv[2]))
                 self._simulator._add_vel_scalar(below_np, -float(dv[0]), -float(dv[1]), -float(dv[2]))
+                # Log it HERE too. _log_opening_impulse was called only from
+                # _process_opening_ramp, so at ramp_frames <= 1 the impulse
+                # was delivered and never recorded, and the pick inspector
+                # then printed "no opening impulse has been delivered to ANY
+                # vertex yet this session" on a run that had just opened the
+                # whole seam at once. An un-instrumented path is not an
+                # absent one, and that line is exactly what a reader would
+                # use to conclude the displacement happened without a push.
+                self._log_opening_impulse(above_np, below_np,
+                                          float(opening_speed))
             else:
                 # Progressive mode: store pristine edge keys (stable across
                 # rebuilds) instead of raw v_above/v_below indices, which
@@ -2328,6 +2340,43 @@ class FEMMethod(SimulationMethod):
         init_vel = np.zeros((n_full_v, 3), dtype=np.float32)
         init_pos[:n_p] = cur_pristine_pos
         init_vel[:n_p] = cur_pristine_vel
+
+        # RE-APPLY THE SNAP MOVE TO THE DEFORMED POSITIONS.
+        #
+        # rest_positions below is self._full_final_pos, the splitter's output,
+        # which carries the projection of every snapped vertex onto the cut
+        # plane. The two lines above then overwrite the pristine originals with
+        # the LIVE positions, which do not. A moved vertex would therefore get a
+        # rest shape on the plane and a current position off it, so every
+        # element touching it is born strained and releases on the first step:
+        # a pop, in exactly the places the move was meant to flatten.
+        #
+        # Nienhuys makes the same point from the other side (section 3.2): the
+        # node is moved in the reference configuration AND its deformed position
+        # is set, rather than one or the other.
+        #
+        # The set is derived from the geometry rather than carried along: an
+        # original whose creation position lies on the cut plane is one the
+        # splitter put there, whether by the crossing snap or by the near-plane
+        # rim snap above it, and in both cases the plane is where it belongs.
+        # Re-projecting the live position keeps whatever physics has done to it
+        # since, minus the component that would lift it off the plane.
+        if (float(self._params.get('snap_tol', 0.0) or 0.0) > 0.0
+                and bool(self._params.get('snap_move', True))
+                and self._cut_normal is not None):
+            _nrm = np.asarray(self._cut_normal, dtype=np.float32)
+            _org = np.asarray(self._cut_origin, dtype=np.float32)
+            _d_creation = (self._full_final_pos[:n_p] - _org) @ _nrm
+            _on_plane = np.abs(_d_creation) <= 1e-6
+            if _on_plane.any():
+                _idx = np.where(_on_plane)[0]
+                _d_live = (init_pos[_idx] - _org) @ _nrm
+                init_pos[_idx] -= _d_live[:, np.newaxis] * _nrm
+                print(f"[Cut] re-projected {len(_idx)} on-plane originals onto "
+                      f"the cut plane in the deformed state (max correction "
+                      f"{np.abs(_d_live).max():.2e}), so the rest shape and "
+                      f"the current position agree and nothing is born "
+                      f"strained", flush=True)
 
         init_fixed = self._full_final_fixed.copy()
         init_fixed[~active_verts_used] = 1  # pin inactive INTER/DUP
@@ -2927,16 +2976,22 @@ class FEMMethod(SimulationMethod):
         self._seam_pairs = seam_pairs
         _t_seams = _t.perf_counter() - _t3
         _t_total = _t.perf_counter() - _t0
-        # [GrowTiming] per-grow timing (commented out to reduce noise; uncomment
-        # to profile the per-frame grow step).
-        # print(f"[GrowTiming] total={_t_total*1000:.1f}ms  "
-        #       f"precomp={_t_precomp*1000:.1f}  "
-        #       f"apply={_t_apply*1000:.1f}  "
-        #       f"snap={_t_snap*1000:.1f}  "
-        #       f"seams={_t_seams*1000:.1f}  "
-        #       f"newly_split={n_new_split}  "
-        #       f"n_full_verts={n_full:,}",
-        #       flush=True)
+        # [GrowTiming] per-grow timing. Printed only when the frame was
+        # expensive, which is the one that matters and the one that used to
+        # need a source edit to see: the FIRST grow pays for the whole lazy
+        # precompute, including the island connectivity pass when
+        # island_reconnect is on, and that is the stall that completes the
+        # sweep in a single step. A per-frame print was too noisy to leave on,
+        # but a threshold costs nothing on the frames that are cheap.
+        if _t_total > 0.05:
+            print(f"[GrowTiming] SLOW GROW total={_t_total*1000:.1f}ms  "
+                  f"precomp={_t_precomp*1000:.1f}  "
+                  f"apply={_t_apply*1000:.1f}  "
+                  f"snap={_t_snap*1000:.1f}  "
+                  f"seams={_t_seams*1000:.1f}  "
+                  f"newly_split={n_new_split}  "
+                  f"n_full_verts={n_full:,}",
+                  flush=True)
 
     def _ensure_full_precompute(self) -> None:
         """
@@ -2963,6 +3018,9 @@ class FEMMethod(SimulationMethod):
                 build_simulator = False,
                 blade_dir       = self._blade_dir,
                 split_mask      = None,      # FULL split
+                snap_tol        = float(self._params.get('snap_tol', 0.0)
+                                        or 0.0),
+                snap_move       = bool(self._params.get('snap_move', True)),
             )
         finally:
             _tcu._QUIET_CUT_LOGS = False
@@ -3177,6 +3235,87 @@ class FEMMethod(SimulationMethod):
                   f"{c['zero_modes']} rotational zero mode(s)", flush=True)
         return is_sliver
 
+    def _audit_cut_element_shapes(self, super_tets, vols, is_sliver) -> None:
+        """
+        The SHAPE of the cut-created elements, which nothing measured before.
+
+        WHY IT WAS INVISIBLE. The sliver cull is a VOLUME threshold
+        (`sliver_vol_threshold`), and volume cannot see shape: a long thin
+        element can carry a perfectly ordinary volume. So a needle survives
+        the cull by construction, not by oversight. `_needle_normal_fix`
+        does not remove anything either; it only drops faces with an aspect
+        ratio over 10 from NORMAL ACCUMULATION, so a needle stops poisoning
+        the shading and stays in the mesh and in the solve.
+        `compute_tet_quality` in meshing/tet_generator.py is never called
+        from the cut path.
+
+        The consequence a user sees is an asterisk on the wound: every
+        pristine tet incident to a crossed edge splits independently and
+        each keeps that edge, so the wound triangles meeting at one
+        intersection vertex number as many as the edge's valence, fanned
+        from that vertex with no shape-aware choice of triangulation.
+
+        The quality metric is the project's own, from `compute_tet_quality`,
+        so the numbers here and there are comparable: 6*sqrt(2)*V / A^1.5
+        over the total surface area A. NOTE that a REGULAR tetrahedron
+        scores 3^-0.75 = 0.4387 on it, not 1.0 as that function's docstring
+        claims, so read 0.4387 as the ceiling.
+        """
+        P = np.asarray(self._full_final_pos, dtype=np.float64)
+        T = np.asarray(super_tets, dtype=np.int64)
+        # _n_orig_val is assigned in _maybe_grow_split AFTER the call to
+        # _ensure_full_precompute that reaches here, so on the first grow it
+        # is still None. _full_n_orig is the value that assignment uses and is
+        # already set by then. A 0 fallback would have classified EVERY live
+        # element as cut-made and reported the whole mesh, so the audit is
+        # skipped rather than scoped wrongly.
+        n_orig = getattr(self, '_full_n_orig', None)
+        if n_orig is None:
+            n_orig = self._n_orig_val
+        if n_orig is None:
+            print("[CutShape] audit skipped: n_orig not known yet, and a "
+                  "default would scope it to the whole mesh", flush=True)
+            return
+        n_orig = int(n_orig)
+
+        live = ~np.asarray(is_sliver, dtype=bool)
+        cut_made = (T.max(axis=1) >= n_orig) & live
+        if not cut_made.any():
+            return
+        t = T[cut_made]
+        p = P[t]
+        e01, e02, e03 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]
+        vol = np.abs(np.einsum('ij,ij->i', np.cross(e01, e02), e03)) / 6.0
+        area = np.zeros(len(t))
+        for a, b, c in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)):
+            area += 0.5 * np.linalg.norm(
+                np.cross(p[:, b] - p[:, a], p[:, c] - p[:, a]), axis=1)
+        q = np.where(area > 1e-12,
+                     (6.0 * np.sqrt(2.0) * vol) / np.power(area, 1.5), 0.0)
+
+        pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+        el = np.stack([np.linalg.norm(p[:, b] - p[:, a], axis=1)
+                       for a, b in pairs], axis=1)
+        ar = el.max(axis=1) / np.maximum(el.min(axis=1), 1e-12)
+
+        thr = float(self._params.get('sliver_vol_threshold', 0.0) or 0.0)
+        pc = np.percentile(q, [1, 50])
+        print(f"[CutShape] {len(t):,} live cut-made elements: quality median "
+              f"{pc[1]:.4f}, 1st pct {pc[0]:.4f} (regular tet = 0.4387); "
+              f"aspect median {np.median(ar):.1f}, worst {ar.max():.1f}",
+              flush=True)
+        n_needle = int((ar > 10.0).sum())
+        if n_needle:
+            # The point of the line: these are needles the VOLUME cull cannot
+            # reach, so saying how far above the threshold they sit is what
+            # shows the cull is not the mechanism that would remove them.
+            vn = vol[ar > 10.0]
+            print(f"[CutShape] {n_needle:,} of them have aspect > 10, and "
+                  f"their median volume is {np.median(vn):.3e}, "
+                  f"{(np.median(vn) / thr) if thr > 0 else float('inf'):.0f}x "
+                  f"the {thr:.1e} cull threshold: a volume cull cannot "
+                  f"remove them", flush=True)
+
     def _build_sliver_and_orphan_data(self) -> None:
         """
         Identify sliver sub-tets in the full-split superset (pristine volume
@@ -3349,10 +3488,25 @@ class FEMMethod(SimulationMethod):
         # zero modes are damped into invisibility anyway and this buys little
         # for what it costs. Turn both on together, not one without the other.
         if bool(self._params.get('island_reconnect', False)):
+            # Timed separately from the rest of the lazy precompute, because
+            # "the cut stalls with --island-reconnect" does not say how much
+            # of the stall is this pass and how much is the full split it
+            # shares a frame with. Without the split there is nothing to
+            # optimise against.
+            import time as _t_isl_mod
+            _t_isl = _t_isl_mod.perf_counter()
             is_sliver = self._reconnect_islands(super_tets, is_sliver, vols,
                                                 n_full_tets)
+            print(f"[Islands] connectivity pass took "
+                  f"{(_t_isl_mod.perf_counter() - _t_isl) * 1e3:.1f} ms",
+                  flush=True)
 
         self._sliver_slots = np.where(is_sliver)[0].astype(np.int32)
+
+        try:
+            self._audit_cut_element_shapes(super_tets, vols, is_sliver)
+        except Exception as _e:
+            print(f"[CutShape] audit skipped ({_e})", flush=True)
 
         # Orphan detection based on END-OF-CUT topology.
         # Every crossing parent tet appears in the superset TWICE: once as an

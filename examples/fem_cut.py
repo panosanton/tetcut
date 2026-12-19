@@ -408,11 +408,12 @@ def main():
     #   --opening-speed 5 --opening-ramp-frames 60
     # OFF by default: it changes the cut topology, so it stays opt-in until
     # the [CutShape] audit says it earns its place.
-    parser.add_argument('--snap-tol', dest='snap_tol', type=float, default=0.0,
+    parser.add_argument('--snap-tol', dest='snap_tol', type=float, default=0.1,
                         help='Snap an edge-plane crossing onto an existing '
                              'vertex when that vertex lies within this many '
-                             'MEDIAN TET EDGE LENGTHS of the cut plane (try '
-                             '0.1; 0 = off, the default). The test is on the '
+                             'MEDIAN TET EDGE LENGTHS of the cut plane '
+                             '(default 0.1; pass 0 to turn it off). '
+                             'The test is on the '
                              'distance to the plane, as in Steinemann et al. '
                              'and Nienhuys, not on a fraction of the edge: a '
                              'long edge nearly parallel to the plane passes a '

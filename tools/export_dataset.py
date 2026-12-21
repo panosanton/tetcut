@@ -11,7 +11,10 @@ The design goal is data availability, not training: you choose the backend,
 the input sweep (mesh / material / cut, fixed value OR [min, max] range), the
 cut behaviour, and exactly which fields get written. Only the combinations in
 SUPPORTED_MATRIX are validated; anything outside it is refused at start-up with
-a clear message rather than silently producing a wrong file.
+a clear message rather than silently producing a wrong file. One refusal is a
+pair of input VALUES rather than a structural mode and so lives outside that
+matrix: a Poisson ratio at or above NU_TANGENT_THRESHOLD without the
+corotational tangent, which inverts elements.
 
 Status tags in the spec: [ready] works now | [build] not yet implemented
 | [open] design-gated (surface / wound-surface question).
@@ -42,7 +45,11 @@ EXPORT = {
 
         # material (FEM keys; a [min, max] list is sampled per run)
         "young_modulus": [3.0e4, 8.0e4],  # Pa                             [ready]
-        "poisson_ratio": 0.40,            #                                [ready]
+        # 0.30 is the delivered configuration's ratio and is realised
+        # exactly. At or above 0.35 the volumetric term requires the
+        # corotational_tangent input further down to be set, and validate()
+        # refuses that pair otherwise; see NU_TANGENT_THRESHOLD.
+        "poisson_ratio": 0.30,            #                                [ready]
         "density":       1000.0,          # kg/m^3                         [ready]
 
         # cut plane
@@ -63,6 +70,11 @@ EXPORT = {
         "opening_speed":        5.0,
         "opening_ramp_frames":  20,
         "sliver_vol_threshold": 1e-5,
+        # Required at poisson_ratio >= NU_TANGENT_THRESHOLD. Costs time per
+        # step and brings the collar artifact back, so it is off by default
+        # and the default ratio is below the threshold instead.
+        "corotational_tangent": False,
+        "tangent_psd":          True,
     },
 
     # ---- 3. Cut behaviour (two INDEPENDENT switches) -----------------------
@@ -151,6 +163,14 @@ from pathlib import Path
 import numpy as np
 
 
+# The Poisson ratio at or above which the volumetric term needs the
+# corotational tangent. Taken from the same test in
+# src/tetcut/fem/simulator.py, which prints a startup warning on exactly
+# this combination, so the two cannot drift apart. Measured consequence of
+# ignoring it: 13 of 3,972 vertices pinned at the velocity cap for the whole
+# settling phase at nu 0.40, against 0 at nu 0.30 and 0 with the tangent on.
+NU_TANGENT_THRESHOLD = 0.35
+
 # --- Supported matrix: the only structural combinations we claim work -------
 SUPPORTED_MATRIX = {
     "backend":            {"fem", "spring_mass"},
@@ -215,6 +235,28 @@ def validate(spec: dict) -> tuple[list, list]:
                 f"Allowed: {allowed}. "
                 f"(topology_recording='growing' and representation='surface' "
                 f"are on the roadmap: [build] and [open] respectively.)")
+
+    # A Poisson ratio at or above the threshold with the corotational tangent
+    # off is the one physically wrong combination the matrix above cannot
+    # express, because it is a pair of input values rather than a structural
+    # mode. A range is judged by its maximum, since any run may sample there.
+    if backend == "fem":
+        inputs = spec.get("inputs", {})
+        nu_spec = inputs.get("poisson_ratio", 0.30)
+        nu_max = (max(nu_spec) if _is_range(nu_spec) else nu_spec)
+        if (float(nu_max) >= NU_TANGENT_THRESHOLD
+                and not inputs.get("corotational_tangent", False)
+                and inputs.get("volumetric", True)):
+            errors.append(
+                f"inputs.poisson_ratio reaches {float(nu_max):.3g}, at or above "
+                f"{NU_TANGENT_THRESHOLD}, with inputs.corotational_tangent off. "
+                f"The implicit step is then linearised with each element's "
+                f"rotation held at rest while the volumetric term dominates, so "
+                f"elements invert: measured as 13 of 3,972 vertices stuck at the "
+                f"velocity cap for the entire settling phase at nu 0.40. Either "
+                f"lower the ratio below {NU_TANGENT_THRESHOLD} or set "
+                f"inputs.corotational_tangent True, which costs time per step "
+                f"and brings the collar artifact back.")
 
     selected: list[str] = []
     for field, on in spec.get("fields", {}).items():
@@ -296,6 +338,8 @@ def _build_method(backend, inputs, run_material, cut_behavior):
             stiffness           = inputs["stiffness"],
             opening_speed       = inputs["opening_speed"],
             opening_ramp_frames = inputs["opening_ramp_frames"],
+            corotational_tangent = bool(inputs.get("corotational_tangent", False)),
+            tangent_psd          = bool(inputs.get("tangent_psd", True)),
         )
         method = FEMMethod(
             cg_iters             = int(inputs["cg_iters"]),

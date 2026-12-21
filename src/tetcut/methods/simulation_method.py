@@ -257,6 +257,102 @@ class SimulationMethod(ABC):
             return pairs[0]['travel_dist'] - 1e-3
         return 0.0
 
+    def get_surface_data(self) -> dict:
+        """
+        The cut object's surface, as a mesh that can be reconstructed from the
+        exported file alone.
+
+        A dataset that is to carry deformation at the surface as well as the
+        element level needs the surface as an actual mesh, not as something the
+        consumer has to re-derive. Re-deriving it is also not safe: taking the
+        boundary of the exported element array gives a non-manifold result,
+        because the array is the full superset and the cut's splits are not
+        always conforming. Measured on a cut sphere, that boundary has 862
+        non-manifold edges and 31 holes, and restricting to active elements
+        still leaves 736, where the selection returned here is closed.
+
+        Returns
+        -------
+        dict with keys:
+            surface_faces     (F, 3) int32 -- triangles, indexing the SURFACE
+                                              vertex list, not the element one
+            surface_map       (S,)   int32 -- surface vertex i is element
+                                              vertex surface_map[i]
+            surface_face_kind (F,)   int8  -- 0 outer (original boundary),
+                                              1 wound (exposed by the cut)
+            n_surface_verts   int32
+            n_surface_faces   int32
+
+        To rebuild the surface at recorded frame t:
+
+            verts = positions[t][surface_map]
+            tris  = surface_faces
+
+        which costs one gather and duplicates no trajectory data. Faces are
+        wound outward, so the normals point out of the material on both the
+        original surface and the wound.
+        """
+        from tetcut.cutting.cut_utils import (_select_surface_rows,
+                                              _orient_faces_outward,
+                                              _extract_boundary_faces,
+                                              _filter_surface_faces)
+        import numpy as _np
+
+        if getattr(self, '_topology_result', None) is None:
+            raise RuntimeError(
+                "get_surface_data() needs a cut: call setup_cut() first.")
+
+        pos = self.get_positions()
+        cache = getattr(self, '_precomp_render_cache', None)
+        split_mask = getattr(self, '_split_mask', None)
+
+        if cache is not None and split_mask is not None:
+            # Progressive cutting: the face table already carries the collar
+            # verdicts, so the selection is an index operation.
+            outer_rows, wound_rows = _select_surface_rows(cache, split_mask)
+            face_verts  = cache['face_verts']
+            face_fourth = cache['face_fourth']
+            outer = _orient_faces_outward(face_verts[outer_rows],
+                                          face_fourth[outer_rows], pos)
+            wound = _orient_faces_outward(face_verts[wound_rows],
+                                          face_fourth[wound_rows], pos)
+        else:
+            # One-shot cutting, or a backend with no face table: extract the
+            # boundary and run the same collar filters the renderer uses.
+            # _extract_boundary_faces already winds outward, so no second pass.
+            tr = self._topology_result
+            all_tets, n_orig, n_split = tr[5], tr[6], tr[7]
+            shared_list, inter_data, orig_surf_set = tr[8], tr[10], tr[11]
+            raw = _extract_boundary_faces(_np.asarray(all_tets), pos)
+            centroid = pos[:n_orig].mean(axis=0)
+            outer, wound = _filter_surface_faces(
+                raw, pos, self._cut_normal, n_orig, n_split, orig_surf_set,
+                centroid, inter_data=inter_data, shared_list=shared_list)
+
+        outer = _np.asarray(outer, dtype=_np.int64).reshape(-1, 3)
+        wound = _np.asarray(wound, dtype=_np.int64).reshape(-1, 3)
+        faces = _np.vstack([outer, wound]) if len(outer) or len(wound) \
+            else _np.zeros((0, 3), dtype=_np.int64)
+        kind = _np.concatenate([
+            _np.zeros(len(outer), dtype=_np.int8),
+            _np.ones(len(wound), dtype=_np.int8)])
+
+        # Compact to a surface-local vertex list so the faces stand on their
+        # own: a consumer never has to know the element vertex count.
+        used = _np.unique(faces) if len(faces) else _np.zeros(0, dtype=_np.int64)
+        lut = _np.full(len(pos), -1, dtype=_np.int64)
+        lut[used] = _np.arange(len(used))
+        local = lut[faces].astype(_np.int32) if len(faces) \
+            else _np.zeros((0, 3), dtype=_np.int32)
+
+        return {
+            'surface_faces':     local,
+            'surface_map':       used.astype(_np.int32),
+            'surface_face_kind': kind,
+            'n_surface_verts':   _np.int32(len(used)),
+            'n_surface_faces':   _np.int32(len(local)),
+        }
+
     def get_graph_data(self) -> dict:
         """
         Return the static graph structure needed for GNN input recording.

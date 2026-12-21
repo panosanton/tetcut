@@ -17,7 +17,14 @@ matrix: a Poisson ratio at or above NU_TANGENT_THRESHOLD without the
 corotational tangent, which inverts elements.
 
 Status tags in the spec: [ready] works now | [build] not yet implemented
-| [open] design-gated (surface / wound-surface question).
+| [open] design-gated.
+
+The surface mesh IS exported, as surface_faces plus surface_map, closed and
+outward-wound, so the file carries deformation at the element level and at
+the surface level. What remains [open] is representation="surface", which
+means surface INSTEAD of volumetric: that one still turns on the unresolved
+question of how a learned model should treat a wound it cannot see in its
+input.
 
 Relationship to tools/generate_dataset.py: that one is the fixed batch
 generator, spring-mass on the sphere with a randomised cut plane and no
@@ -118,9 +125,12 @@ EXPORT = {
         # applied forcing, recorded as cause->effect
         "applied_forcing": False,    # opening impulse + poke events       [build]
 
-        # surface (only if representation == "surface")
-        "surface_faces":   False,    # (F,3) triangles                     [open]
-        "surface_map":     False,    # tet-vert -> surface-vert index      [open]
+        # surface mesh, exported alongside the volumetric data so a
+        # consumer has deformation at both levels. Rebuild frame t with
+        #   verts = positions[t][surface_map]; tris = surface_faces
+        "surface_faces":     True,   # (F,3) triangles, surface-local     [ready]
+        "surface_map":       True,   # surface-vert -> element-vert index [ready]
+        "surface_face_kind": True,   # 0 outer, 1 wound                   [ready]
 
         # cut definition + sizes
         "cut_normal":     True,
@@ -206,8 +216,12 @@ FIELD_SPEC = {
     "node_category":   (["node_category"],   set(), "build"),
     "side_label":      (["side_label"],      set(), "build"),
     "applied_forcing": (["applied_forcing"], set(), "build"),
-    "surface_faces":   (["surface_faces"],   set(), "open"),
-    "surface_map":     (["surface_map"],     set(), "open"),
+    "surface_faces":   (["surface_faces", "n_surface_faces"],
+                                             {"fem", "spring_mass"}, "ready"),
+    "surface_map":     (["surface_map", "n_surface_verts"],
+                                             {"fem", "spring_mass"}, "ready"),
+    "surface_face_kind": (["surface_face_kind"],
+                                             {"fem", "spring_mass"}, "ready"),
     # run_params is injected by the driver, not produced by the sim
     "run_params":      ([], {"fem", "spring_mass"}, "ready"),
 }

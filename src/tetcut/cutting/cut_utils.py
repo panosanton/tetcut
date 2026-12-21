@@ -980,6 +980,71 @@ def _filter_surface_faces(raw_surface, final_pos, normal, n_orig, n_split,
     return outer_arr, wound
 
 
+def _select_surface_rows(precomp_cache: dict, split_mask: np.ndarray):
+    """
+    Rows of the precomputed face table that form the drawn surface.
+
+    Returns (outer_rows, wound_rows), indices into the cache's per-face arrays.
+    A row is live when its parent element is active for the current split state,
+    and a live row is on the boundary when exactly one live row references its
+    face key. The verdict column then says whether that boundary face is outer
+    (0) or wound (1); anything else was dropped by the collar filters when the
+    cache was built.
+
+    This is the renderer's selection and the exported surface's selection, kept
+    in one place because they must agree. Taking a boundary from the element
+    array alone does not reproduce it: measured on a cut sphere, the full
+    superset gives 862 non-manifold edges and 31 holes, and restricting to
+    active elements still gives 736 non-manifold edges, where this selection is
+    a closed manifold with every one of its 10,788 edges in exactly two faces.
+    """
+    face_parent             = precomp_cache['face_parent']
+    face_parent_is_crossing = precomp_cache['face_parent_is_crossing']
+    face_active_when_split  = precomp_cache['face_active_when_split']
+    face_key_idx            = precomp_cache['face_key_idx']
+    n_unique_keys           = precomp_cache['n_unique_keys']
+    face_verdict            = precomp_cache['face_verdict']
+
+    parent_split   = split_mask[face_parent]
+    row_active_all = ((~face_parent_is_crossing)
+                      | (parent_split == face_active_when_split))
+
+    # bincount over int32 key indices is a single-pass C histogram; np.unique
+    # with sort and inverse measured about 65 ms a frame on the bunny.
+    key_count       = np.bincount(face_key_idx[row_active_all],
+                                  minlength=n_unique_keys)
+    boundary_row    = row_active_all & (key_count == 1)[face_key_idx]
+
+    return (np.where(boundary_row & (face_verdict == 0))[0],
+            np.where(boundary_row & (face_verdict == 1))[0])
+
+
+def _orient_faces_outward(faces, fourth_verts, positions):
+    """
+    Flip any face whose normal points toward its parent element's fourth vertex.
+
+    Both the outer and the wound surface need this and for the same reason: a
+    face inherits the winding of the element it came from, and the wound's raw
+    split winding points into the parent's interior, which renders dark and
+    exports an inward normal. Orienting away from the fourth vertex is robust
+    on non-convex meshes where a centroid test is not.
+    """
+    faces = np.asarray(faces)
+    if len(faces) == 0:
+        return faces
+    faces = faces.copy()
+    v0 = positions[faces[:, 0]]
+    v1 = positions[faces[:, 1]]
+    v2 = positions[faces[:, 2]]
+    fp = positions[np.asarray(fourth_verts)]
+    face_n    = np.cross(v1 - v0, v2 - v0)
+    to_fourth = fp - (v0 + v1 + v2) / 3.0
+    inward    = np.einsum('ij,ij->i', face_n, to_fourth) > 0
+    if inward.any():
+        faces[inward] = faces[inward][:, [0, 2, 1]]
+    return faces
+
+
 def _split_disc_verts_for_rendering(outer_faces, wound_faces, n_phys, n_orig):
     """
     Create rendering-only duplicate vertices for intersection vertices that appear

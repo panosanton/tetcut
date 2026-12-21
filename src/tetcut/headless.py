@@ -134,6 +134,15 @@ class HeadlessSim:
         # trajectory share one topology for both backends and both cut modes.
         static = method.get_graph_data()
 
+        # The surface is captured here too, and for the same reason: under a
+        # progressive cut it is defined by the final split state. A backend
+        # that cannot produce one is not an error, so the trajectory is still
+        # written without it.
+        try:
+            static = {**static, **method.get_surface_data()}
+        except (NotImplementedError, RuntimeError) as _e:
+            print(f"[HeadlessSim] no surface exported: {_e}")
+
         # Undeformed reference for a graph network: the first recorded
         # frame, which is already on the post-cut topology and effectively
         # at rest (one solver step in, no gravity by default). Taken from

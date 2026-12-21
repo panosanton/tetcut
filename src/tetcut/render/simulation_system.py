@@ -91,6 +91,8 @@ from ..cutting.cut_utils import (
     _split_crossed_tets,
     _cut_topology_physics,
     _filter_surface_faces,
+    _select_surface_rows,
+    _orient_faces_outward,
     _split_disc_verts_for_rendering,
     _split_old_wound_collar,
     _build_springs,
@@ -1291,22 +1293,9 @@ def _fast_rebuild_progressive_render(comp: TaichiSimulationComponent,
     # visual explosions while staying attached to the rest of the mesh.
     # Slivers are removed from the topology at bake; the carried surface
     # set (_bake_current_state) takes over their spots for the next cut.
-    parent_split      = split_mask[face_parent]
-    row_active_all    = (~face_parent_is_crossing) | (parent_split == face_active_when_split)
-
-    # -- Boundary detection via bincount on precomputed unique-key indices --
-    # A face is boundary iff exactly one active row references its unique key.
-    # bincount over int32 indices is a single-pass C-level histogram, faster
-    # than np.unique(sort + inverse + count) which was ~65ms/frame on bunny.
-    active_key_idx = face_key_idx[row_active_all]
-    key_count      = np.bincount(active_key_idx, minlength=n_unique_keys)
-    is_boundary_key = (key_count == 1)
-    boundary_row_mask = row_active_all & is_boundary_key[face_key_idx]
-
-    outer_row_mask = boundary_row_mask & (face_verdict == 0)
-    wound_row_mask = boundary_row_mask & (face_verdict == 1)
-    outer_rows = np.where(outer_row_mask)[0]
-    wound_rows = np.where(wound_row_mask)[0]
+    # Shared with the exported surface: see _select_surface_rows. The two must
+    # pick the same faces, so the selection lives in one place.
+    outer_rows, wound_rows = _select_surface_rows(cache, split_mask)
 
     outer_faces = face_verts[outer_rows].copy()  # (n_outer, 3) uint32
     wound_faces = face_verts[wound_rows]         # (n_wound, 3) uint32
@@ -1324,38 +1313,17 @@ def _fast_rebuild_progressive_render(comp: TaichiSimulationComponent,
     _rr_t_boundary = time.perf_counter() - _rr_t0
     _rr_t1 = time.perf_counter()
 
-    # -- Winding correction on outer faces --
-    if len(outer_faces) > 0:
-        fourth_v = face_fourth[outer_rows]
-        v0 = final_pos[outer_faces[:, 0]]
-        v1 = final_pos[outer_faces[:, 1]]
-        v2 = final_pos[outer_faces[:, 2]]
-        fp = final_pos[fourth_v]
-        face_n    = np.cross(v1 - v0, v2 - v0)
-        to_fourth = fp - (v0 + v1 + v2) / 3.0
-        inward    = np.einsum('ij,ij->i', face_n, to_fourth) > 0
-        if inward.any():
-            outer_faces[inward] = outer_faces[inward][:, [0, 2, 1]]
-
-    # -- Winding correction on wound faces (same rule as outer) --
-    # Without this the wound keeps its raw split winding, which points INWARD
-    # (toward the parent tet's interior vertex), so the cut surface renders dark.
-    # Orient each wound face away from its 4th vertex: the above-half wound then
-    # faces down into the gap and the below-half wound faces up -- both outward,
-    # away from their own material. This matches what the baked/standard surface
-    # path already does (why a previous cut's wound lights up after a bake).
-    if len(wound_faces) > 0:
-        wound_faces = wound_faces.copy()
-        w_fourth = face_fourth[wound_rows]
-        wv0 = final_pos[wound_faces[:, 0]]
-        wv1 = final_pos[wound_faces[:, 1]]
-        wv2 = final_pos[wound_faces[:, 2]]
-        wfp = final_pos[w_fourth]
-        w_face_n    = np.cross(wv1 - wv0, wv2 - wv0)
-        w_to_fourth = wfp - (wv0 + wv1 + wv2) / 3.0
-        w_inward    = np.einsum('ij,ij->i', w_face_n, w_to_fourth) > 0
-        if w_inward.any():
-            wound_faces[w_inward] = wound_faces[w_inward][:, [0, 2, 1]]
+    # -- Winding correction, outer and wound by the same rule --
+    # A face inherits its parent element's winding, and the wound's raw split
+    # winding points INWARD (toward the parent tet's interior vertex), so the
+    # cut surface would render dark. Orienting away from the fourth vertex puts
+    # the above-half wound facing down into the gap and the below-half facing
+    # up, both away from their own material, which is what the baked surface
+    # path already does. Shared with the exported surface.
+    outer_faces = _orient_faces_outward(outer_faces, face_fourth[outer_rows],
+                                        final_pos)
+    wound_faces = _orient_faces_outward(wound_faces, face_fourth[wound_rows],
+                                        final_pos)
 
     _rr_t_wind = time.perf_counter() - _rr_t1
     _rr_t2 = time.perf_counter()

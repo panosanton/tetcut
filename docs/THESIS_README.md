@@ -77,6 +77,10 @@ Trains a graph neural network on simulation trajectories to predict soft-tissue 
 - Dataset generation script implemented (`generate_dataset.py`) -- randomised cuts, ~11.5h for 3000 runs
 - Configurable exporter (`export_dataset.py`) drives either backend from one spec
 - `FEMMethod.get_graph_data` records the tet graph, so FEM datasets export too
+- `get_surface_data` (base class, both backends) exports the cut object's
+  surface as a closed, outward-wound triangle mesh: `surface_faces` indexed
+  into its own vertex list, `surface_map` gathering those vertices out of the
+  trajectory, and `surface_face_kind` tagging each face outer or wound
 - `inspect_dataset.py` validates a .npz file from either backend
 - Data format: (T, N, 3) trajectory + post-cut graph per .npz, ~20 MB/file
 - `get_graph_data()` added to `SimulationMethod` API for GNN-friendly graph extraction
@@ -277,6 +281,11 @@ The tetrahedral mesh machinery, which upstream `mesh_lib.py` does not have:
 - Any scalar input may be a fixed value or a `[min, max]` range sampled per run
 - Writes a `manifest.csv` indexing every run, per-run provenance inside each
   `.npz`, and an optional float16 storage mode for the geometry arrays
+- Exports the surface mesh alongside the volumetric data. Rebuild it for a
+  recorded frame with `verts = positions[t][surface_map]` and
+  `tris = surface_faces`; no trajectory data is duplicated. Taking the
+  boundary of `tetrahedra` yourself does NOT work, because that array is the
+  full superset of sub-elements and its boundary is not a closed manifold
 - Use this unless you specifically want to reproduce `generate_dataset.py`'s
   measured figures
 

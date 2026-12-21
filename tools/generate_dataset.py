@@ -67,7 +67,14 @@ from tetcut.headless import HeadlessSim
 
 # ---------------------------------------------------------------------------
 # Simulation parameters -- the spring-mass demo settings carried over from
-# the pyGandalf fork, which is where that demo still lives
+# the pyGandalf fork, which is where that demo still lives.
+#
+# opening_speed and v_max had drifted to 4.0 here while the demo used 20.0.
+# Gravity is zero, so the opening impulse is the only thing that separates
+# the two halves: at 4.0 the recorded seam gap settled at 0.115 per cent of
+# the mesh extent, against 0.587 per cent at 20.0, measured on the same cut
+# plane. Exported trajectories were therefore nearly static. Keep these in
+# step with the demo.
 # ---------------------------------------------------------------------------
 SIM_PARAMS = dict(
     stiffness           = 200.0,
@@ -76,9 +83,9 @@ SIM_PARAMS = dict(
     time_step           = 0.005,
     substeps            = 4,
     gravity             = [0.0, 0.0, 0.0],
-    opening_speed       = 4.0,
+    opening_speed       = 20.0,
     blade_speed         = 0.5,
-    v_max               = 4.0,
+    v_max               = 20.0,
     spring_damping      = 2.0,
     opening_ramp_frames = 20,
 )

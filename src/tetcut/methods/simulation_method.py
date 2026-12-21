@@ -416,6 +416,14 @@ class SpringMassMethod(SimulationMethod):
         sk_cut = np.full(len(shared_list), stiffness * 0.5, dtype=np.float32)
         new_sim.extend_springs(sa_cut, sb_cut, sr_cut, sk_cut)
 
+        # Snapshot the initial spring stiffness now, at setup, so
+        # get_graph_data reports the correct stiffnesses_max even when it is
+        # called after the blade sweep. By then advance_blade has zeroed _sk
+        # for every broken cutting spring, and a recording made from the live
+        # values would report zero stiffness for exactly the springs the cut
+        # is defined by.
+        self._initial_sk = np.array(self._simulator._sk, dtype=np.float32).copy()
+
         # Build ordered manifest of seam pairs for advance_blade().
         seam_pairs = []
         for i, v_above in enumerate(shared_list):
@@ -455,7 +463,11 @@ class SpringMassMethod(SimulationMethod):
         sa   = np.array(sim._sa, dtype=np.int32)
         sb   = np.array(sim._sb, dtype=np.int32)
         sr   = np.array(sim._sr, dtype=np.float32)
-        sk   = np.array(sim._sk, dtype=np.float32)
+        # Prefer the setup-time snapshot (see setup_cut); fall back to the
+        # live values if this is somehow called before a cut.
+        sk   = getattr(self, '_initial_sk', None)
+        if sk is None:
+            sk = np.array(sim._sk, dtype=np.float32)
 
         n_springs    = len(sa)
         n_structural = n_springs - len(self._seam_pairs)
@@ -4188,6 +4200,97 @@ class FEMMethod(SimulationMethod):
     @property
     def n_orig(self) -> int | None:
         return self._n_orig_val
+
+    @property
+    def initial_blade_travel(self) -> float:
+        """
+        Blade travel to start a headless sweep from, in both cut modes.
+
+        The base implementation reads _seam_pairs[0], which is right once
+        that list exists. Under a progressive cut it does not exist when
+        setup_cut() returns: the pairs are built on the first
+        advance_blade() call, so the base property falls through to 0.0 and
+        the sweep starts in the MIDDLE of the schedule, releasing every pair
+        behind that point in one frame. Measured on the sphere: a schedule
+        spanning [-3.948, 3.948] against a sweep that ran [0.005, 3.950], so
+        about half the cut happened at once and only the second half was
+        progressive.
+
+        setup_cut() does populate _split_schedule, so fall back to that and
+        start just before the first element due to split.
+        """
+        pairs = getattr(self, '_seam_pairs', None)
+        if pairs:
+            return pairs[0]['travel_dist'] - 1e-3
+        sched = getattr(self, '_split_schedule', None)
+        mask  = getattr(self, '_crossing_mask', None)
+        if sched is not None and mask is not None and bool(mask.any()):
+            return float(np.min(sched[mask])) - 1e-3
+        return 0.0
+
+    def get_graph_data(self) -> dict:
+        """
+        Snapshot the tetrahedral graph after setup_cut() for dataset recording.
+
+        For FEM the "graph" is the tetrahedral mesh itself, since there is no
+        spring network, so this returns the post-cut tet connectivity, the
+        edges derived from it, per-vertex physical state, and the
+        seam-separation schedule. That schedule is the FEM analogue of the
+        spring-mass spring_break_at: which vertex pairs separate, and at what
+        blade travel they release.
+
+        Called once by HeadlessSim.run_and_record(), at the END of the run,
+        and it must stay there. With progressive_cut=False the topology is
+        final when setup_cut() returns, so the capture point would not
+        matter. With progressive_cut=True it does: setup_cut() leaves the
+        mesh unsplit and the superset layout is built on the first
+        advance_blade() call, so a snapshot taken at setup time reports the
+        PRE-cut vertex count against a post-cut trajectory. That was measured,
+        not reasoned about: capturing at setup gave masses and fixed of length
+        2,934 against a recorded N of 3,972.
+
+        Returns
+        -------
+        dict with keys:
+            tetrahedra      (Tt, 4) int32   -- tet connectivity after the cut
+            edges           (E, 2)  int32   -- unique undirected edges from the tets
+            masses          (N,)    float32 -- per-vertex mass
+            fixed           (N,)    int32   -- 1 = fixed (boundary condition), 0 = free
+            seam_separation (S, 3)  float32 -- [v_above, v_below, travel_dist] per
+                                               seam pair: the two vertices that
+                                               separate and the blade travel at
+                                               which they release
+            n_tets          int32
+            n_seams         int32
+        """
+        sim      = self._simulator
+        n_active = sim.n_verts
+        tets     = np.asarray(self._current_tets, dtype=np.int32)
+
+        # The six undirected edges of every tet, deduplicated. Column pairs are
+        # the tet's edges (0-1, 0-2, 0-3, 1-2, 1-3, 2-3); sort each pair so
+        # (a, b) and (b, a) collapse, then unique over rows.
+        e = tets[:, [0, 1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3]].reshape(-1, 2)
+        e = np.sort(e, axis=1)
+        edges = np.unique(e, axis=0).astype(np.int32)
+
+        pairs = self._seam_pairs or []
+        seam_separation = np.array(
+            [[p['v_above'], p['v_below'], p['travel_dist']] for p in pairs],
+            dtype=np.float32,
+        ).reshape(-1, 3)
+
+        # _masses and _fixed are capacity-allocated, so they must be sliced to
+        # the active vertex count or the trailing padding ships with the file.
+        return {
+            'tetrahedra':      tets,
+            'edges':           edges,
+            'masses':          sim._masses.to_numpy()[:n_active].astype(np.float32),
+            'fixed':           sim._fixed.to_numpy()[:n_active].astype(np.int32),
+            'seam_separation': seam_separation,
+            'n_tets':          np.int32(len(tets)),
+            'n_seams':         np.int32(len(pairs)),
+        }
 
 
 # ---------------------------------------------------------------------------

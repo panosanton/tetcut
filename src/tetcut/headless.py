@@ -9,12 +9,14 @@ Typical usage:
 
     sim  = HeadlessSim(method, cut_normal, cut_origin, blade_travel_dir)
     data = sim.run_and_record()
-    # data['positions']  (T, N, 3)
-    # data['velocities'] (T, N, 3)
+    # data['positions']      (T, N, 3)
+    # data['velocities']     (T, N, 3)
+    # data['rest_positions'] (N, 3)
     # + whatever keys method.get_graph_data() returns
 
-To use a different backend (e.g. FEMMethod), replace the first two lines.
-The rest of the code is unchanged.
+To use a different backend, replace the first two lines. The rest of the
+code is unchanged: SpringMassMethod and FEMMethod both implement
+get_graph_data(), so both can be recorded.
 """
 
 import numpy as np
@@ -30,8 +32,9 @@ class HeadlessSim:
     (i.e. method.initialize(tet_mesh, params) already called).
 
     Recording requires the method to implement get_graph_data().
-    If it does not, run_and_record() raises NotImplementedError at
-    the point where graph data is requested.
+    SpringMassMethod and FEMMethod do; NeuralMethod does not, and for
+    such a method run_and_record() raises NotImplementedError at the
+    point where graph data is requested.
     """
 
     def __init__(self,
@@ -94,8 +97,6 @@ class HeadlessSim:
         time_step   = method.time_step
         blade_speed = method.blade_speed
 
-        static = method.get_graph_data()
-
         positions_list  = []
         velocities_list = []
         blade_prog_list = []
@@ -122,11 +123,30 @@ class HeadlessSim:
             if i % record_every == 0:
                 _record()
 
+        # The static graph is captured HERE, after the cut has fully run,
+        # and must not be moved back to before the sweep. Under a
+        # progressive cut the topology is still unsplit when setup_cut()
+        # returns: the superset layout is built on the first advance_blade()
+        # call. A snapshot taken at setup therefore describes the pre-cut
+        # mesh while the trajectory holds the post-cut one, which was
+        # measured as masses and fixed of length 2,934 against a recorded N
+        # of 3,972. Capturing at the end guarantees the static graph and the
+        # trajectory share one topology for both backends and both cut modes.
+        static = method.get_graph_data()
+
+        # Undeformed reference for a graph network: the first recorded
+        # frame, which is already on the post-cut topology and effectively
+        # at rest (one solver step in, no gravity by default). Taken from
+        # the trajectory rather than from the mesh so its N is guaranteed
+        # to match the recorded positions.
+        rest_positions = positions_list[0].copy()
+
         return {
             'cut_normal':     self._cut_normal,
             'cut_origin':     self._cut_origin,
             'n_orig':         np.int32(method.n_orig),
             'n_phys':         np.int32(method.vertex_count),
+            'rest_positions': rest_positions,
             'positions':      np.stack(positions_list,  axis=0),
             'velocities':     np.stack(velocities_list, axis=0),
             'blade_progress': np.array(blade_prog_list, dtype=np.float32),

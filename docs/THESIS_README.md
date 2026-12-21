@@ -75,7 +75,9 @@ Trains a graph neural network on simulation trajectories to predict soft-tissue 
 
 - Headless simulation runner implemented (`headless.py`) -- strips OpenGL/ECS, exposes pure physics, method-agnostic
 - Dataset generation script implemented (`generate_dataset.py`) -- randomised cuts, ~11.5h for 3000 runs
-- `inspect_dataset.py` validates a .npz file
+- Configurable exporter (`export_dataset.py`) drives either backend from one spec
+- `FEMMethod.get_graph_data` records the tet graph, so FEM datasets export too
+- `inspect_dataset.py` validates a .npz file from either backend
 - Data format: (T, N, 3) trajectory + post-cut graph per .npz, ~20 MB/file
 - `get_graph_data()` added to `SimulationMethod` API for GNN-friendly graph extraction
 - GNN model and training script: not yet written
@@ -264,9 +266,24 @@ The tetrahedral mesh machinery, which upstream `mesh_lib.py` does not have:
 
 ### `tools/generate_dataset.py`
 - Batch runner: N randomised cuts, each saved as a .npz file with trajectory + graph data
+- Fixed configuration: spring-mass backend on the sphere, randomised cut plane,
+  and nothing adjustable beyond run count, output directory and seed
+
+### `tools/export_dataset.py`
+- The general exporter. Backend (`fem` or `spring_mass`), the input sweep, the
+  cut behaviour and which fields to write are all set in the `EXPORT` dict at
+  the top of the file; a supported matrix refuses unimplemented combinations at
+  start-up rather than writing a wrong file
+- Any scalar input may be a fixed value or a `[min, max]` range sampled per run
+- Writes a `manifest.csv` indexing every run, per-run provenance inside each
+  `.npz`, and an optional float16 storage mode for the geometry arrays
+- Use this unless you specifically want to reproduce `generate_dataset.py`'s
+  measured figures
 
 ### `tools/inspect_dataset.py`
 - Validates a single .npz dataset file, prints shape and stats
+- Detects the backend from the keys present, so it reads both spring-mass files
+  (spring network) and FEM files (tet mesh plus seam-separation schedule)
 
 ---
 
@@ -335,8 +352,11 @@ python examples/fem_cut.py
 # FEM simulation (bunny, debug colors)
 python examples/fem_cut.py --mesh _bunny_jacobson --debug-colors
 
-# Dataset generation (headless, 100 runs)
+# Dataset generation, fixed batch generator (spring-mass, sphere)
 python tools/generate_dataset.py --n_runs 100
+
+# Dataset export, configurable (edit the EXPORT dict to pick the backend)
+python tools/export_dataset.py --n_runs 20 --out dataset_fem
 
 # Validate a dataset file
 python tools/inspect_dataset.py path/to/file.npz

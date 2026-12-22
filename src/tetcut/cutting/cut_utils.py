@@ -1503,26 +1503,73 @@ def _update_vbo(vao: int, vbo: int, data: np.ndarray):
     gl.glBindVertexArray(0)
 
 
-def _compute_debug_face_colors(faces: np.ndarray, n_orig: int) -> np.ndarray:
+# Face-category palette, as (outer, collar, wound). The debug default is
+# chosen for separation on screen while a cut is being inspected, which is why
+# it is saturated and why no two categories are near each other in hue.
+#
+# It is a module constant rather than three literals inside the classifier so
+# that a caller can replace it. Figure mode does exactly that: a document
+# figure wants the same restrained blue-and-orange as the rest of the figures,
+# not a debug view's green and red, and the CATEGORIES are what carries the
+# information either way.
+DEBUG_PALETTE = {
+    'outer':  [0.3, 0.5, 0.8],
+    'collar': [0.3, 0.7, 0.4],
+    'wound':  [0.85, 0.1, 0.1],
+}
+
+
+def set_face_palette(outer=None, collar=None, wound=None):
+    """Replace one or more category colours. Each is an RGB triple in 0..1."""
+    for key, value in (('outer', outer), ('collar', collar), ('wound', wound)):
+        if value is not None:
+            DEBUG_PALETTE[key] = [float(c) for c in value]
+
+
+def _compute_debug_face_colors(faces: np.ndarray, n_orig: int,
+                               shared_list=None) -> np.ndarray:
     """
     Assign one color per face (not per vertex) for crisp unblended debug rendering.
-      green (0.3, 0.7, 0.4)  — regular outer face  (all vertices < n_orig)
-      blue  (0.15, 0.35, 0.9) — collar face         (mixed: some vertices >= n_orig)
-      red   (0.85, 0.1, 0.1)  — disc / wound face   (all vertices >= n_orig)
+    Categories, coloured from DEBUG_PALETTE:
+      outer  — regular outer face  (no vertex on the cut plane)
+      collar — collar face         (some but not all vertices on the plane)
+      wound  — disc / wound face   (every vertex on the plane)
+
+    PASS shared_list WHENEVER YOU HAVE IT. A vertex is on the cut plane if its
+    index is >= n_orig OR it is an original vertex that snapping pulled onto
+    the plane, and shared_list is where the snapped ones are recorded. Judging
+    by index alone sorts any wound face holding a snapped vertex into collar,
+    which painted 4 to 8 per cent of the cut surface green: one snapped vertex
+    mis-colours every face around it, so 52 of them mis-coloured 583 faces on
+    a measured run.
+
+    Omitting it falls back to the index test, which is correct only when
+    nothing was snapped. That is why it is a parameter with a default rather
+    than being required: callers that genuinely have no seam list still work,
+    and the ones that do have it now pass it.
+
     Returns (N_faces, 3) float32.
     """
     n = len(faces)
-    colors = np.tile([0.3, 0.5, 0.8], (n, 1)).astype(np.float32)   # blue — original surface
+    colors = np.tile(DEBUG_PALETTE['outer'], (n, 1)).astype(np.float32)
+    if n == 0:
+        return colors
 
-    v = faces  # (N, 3)
-    all_new = np.all(v >= n_orig, axis=1)
-    any_new = np.any(v >= n_orig, axis=1)
+    on_plane = np.zeros(max(int(faces.max()) + 1, n_orig), dtype=bool)
+    on_plane[n_orig:] = True
+    if shared_list is not None and len(shared_list) > 0:
+        seam = np.asarray(shared_list, dtype=np.int64)
+        on_plane[seam[(seam >= 0) & (seam < len(on_plane))]] = True
 
-    colors[any_new & ~all_new] = [0.3, 0.7, 0.4]    # green — collar
-    colors[all_new]             = [0.85, 0.1, 0.1]   # red   — disc
+    v_on = on_plane[faces]
+    all_on = v_on.all(axis=1)
+    any_on = v_on.any(axis=1)
 
-    n_green = int((any_new & ~all_new).sum())
-    n_red   = int(all_new.sum())
+    colors[any_on & ~all_on] = DEBUG_PALETTE['collar']
+    colors[all_on]           = DEBUG_PALETTE['wound']
+
+    n_green = int((any_on & ~all_on).sum())
+    n_red   = int(all_on.sum())
     _log(f"[Cut] Debug colors: {n_green} collar faces (green), {n_red} disc faces (red), "
           f"{n - n_green - n_red} outer faces (blue)")
     return colors

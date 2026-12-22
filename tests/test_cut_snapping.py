@@ -380,3 +380,104 @@ def test_snapped_vertex_is_labelled_by_the_half_that_holds_it():
         "would have said %+d" % ('above' if n_above else 'below',
                                  int(side[CENTRE]),
                                  1 if d_centre >= 0 else -1))
+
+# ---------------------------------------------------------------------------
+# 5. SNAPPING AND THE DEBUG FACE COLOURS
+#
+# Snapping is what makes "on the cut plane" a different set from "index >=
+# n_orig": a snapped vertex is an ORIGINAL vertex sitting on the plane, and
+# shared_list is where those are recorded. Any code that sorts faces by index
+# instead of by plane membership mis-sorts every wound face that holds one.
+#
+# Measured on the bunny before the repair, three cuts: 52, 43 and 28 snapped
+# vertices mis-coloured 583, 493 and 316 wound faces, 4 to 8 per cent of the
+# cut surface, because one snapped vertex spoils every face around it. The
+# symptom was green patches on the cut surface in the debug view.
+#
+# The drawn geometry and the exported surface were never affected: both take
+# their wound set from the on-plane predicate. This was a colour defect, and
+# the test is here rather than in a rendering test because SNAPPING is what
+# creates the condition.
+# ---------------------------------------------------------------------------
+
+def _colour_case():
+    """A face set covering every category, with vertex 7 snapped.
+
+    n_orig is 10, so 10..12 are cut-created. Vertex 7 is an original vertex
+    that snapping has placed on the plane.
+    """
+    faces = np.array([
+        [0, 1, 2],      # outer:  nothing on the plane
+        [0, 1, 10],     # collar: one cut-created vertex
+        [10, 11, 12],   # wound:  all cut-created
+        [7, 10, 11],    # wound:  snapped original plus two cut-created
+        [0, 7, 10],     # collar: vertex 0 is off the plane
+    ], dtype=np.int64)
+    return faces, 10, [7]
+
+
+def _rows(colors, name):
+    want = np.asarray(cu.DEBUG_PALETTE[name], dtype=np.float32)
+    return np.where(np.all(np.isclose(colors, want), axis=1))[0]
+
+
+def test_snapped_wound_face_is_coloured_wound_not_collar():
+    """The repair: with the seam list, plane membership decides the colour."""
+    faces, n_orig, shared = _colour_case()
+    colors = cu._compute_debug_face_colors(faces, n_orig, shared)
+
+    assert list(_rows(colors, 'outer')) == [0]
+    assert list(_rows(colors, 'collar')) == [1, 4]
+    # Row 3 is the one that matters: a wound face holding a snapped original.
+    assert list(_rows(colors, 'wound')) == [2, 3]
+
+
+def test_without_the_seam_list_the_snapped_face_is_mis_coloured():
+    """THIS TEST ASSERTS THE DEFECT, so the one above cannot pass vacuously.
+
+    Omitting shared_list leaves the function with only the index test, which
+    is what shipped. If this ever stops holding, the fallback has changed and
+    the test above is no longer evidence that the seam list is what fixes it.
+    """
+    faces, n_orig, _shared = _colour_case()
+    colors = cu._compute_debug_face_colors(faces, n_orig)
+
+    # Row 3 is a wound face, and without the seam list it comes back collar.
+    assert 3 in _rows(colors, 'collar')
+    assert 3 not in _rows(colors, 'wound')
+
+
+def test_a_face_of_only_snapped_originals_is_wound():
+    """Every vertex on the plane, none of them cut-created.
+
+    A plane through a layer of existing vertices produces this, and judged by
+    index it looks like an ordinary outer face rather than collar, so it is a
+    separate failure from the one above: not a wrong category but the exact
+    opposite category.
+    """
+    faces = np.array([[5, 6, 7]], dtype=np.int64)
+    colors = cu._compute_debug_face_colors(faces, 10, [5, 6, 7])
+    assert list(_rows(colors, 'wound')) == [0]
+
+    plain = cu._compute_debug_face_colors(faces, 10)
+    assert list(_rows(plain, 'outer')) == [0]
+
+
+def test_the_palette_is_what_the_colours_come_from():
+    """Figure mode replaces the palette; the classifier must follow it.
+
+    Guards the other half of the same class of defect: a second hard-coded
+    copy of the colours would pass every test above and still ignore an
+    override.
+    """
+    faces, n_orig, shared = _colour_case()
+    saved = dict(cu.DEBUG_PALETTE)
+    try:
+        cu.set_face_palette(outer=(0.1, 0.2, 0.3), collar=(0.4, 0.5, 0.6),
+                            wound=(0.7, 0.8, 0.9))
+        colors = cu._compute_debug_face_colors(faces, n_orig, shared)
+        assert np.allclose(colors[3], [0.7, 0.8, 0.9])
+        assert np.allclose(colors[0], [0.1, 0.2, 0.3])
+    finally:
+        cu.DEBUG_PALETTE.clear()
+        cu.DEBUG_PALETTE.update(saved)

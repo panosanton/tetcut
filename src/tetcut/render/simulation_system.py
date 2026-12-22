@@ -1211,7 +1211,8 @@ def _perform_cut(comp: TaichiSimulationComponent,
 
     new_normals       = _compute_normals_post_cut(render_pos, all_faces,
                                                   n_orig, n_split, inter_data, shared_list, normal)
-    face_colors       = _compute_debug_face_colors(all_faces, n_orig)
+    face_colors       = _compute_debug_face_colors(all_faces, n_orig,
+                                                   shared_list)
     comp._debug_colors = face_colors.copy()
 
     # Build expanded (unindexed) arrays — each face owns its 3 private vertices.
@@ -1619,7 +1620,8 @@ def _rebuild_progressive_render(comp: TaichiSimulationComponent,
     comp._n_outer_faces     = len(outer_faces)
     comp._face_expanded     = True
 
-    face_colors = _compute_debug_face_colors(all_render_faces, n_orig)
+    face_colors = _compute_debug_face_colors(all_render_faces, n_orig,
+                                             shared_list)
     if len(collar_tet_faces) > 0:
         face_colors[collar_tet_face_offset:] = [1.0, 0.85, 0.0]
     comp._debug_colors = face_colors.copy()
@@ -2053,7 +2055,8 @@ def _check_disc_parallelism(comp: TaichiSimulationComponent,
         all_faces   = (np.vstack([comp._outer_faces, all_disc])
                        if comp._outer_faces is not None and len(comp._outer_faces) > 0
                        else all_disc)
-        face_colors = _compute_debug_face_colors(all_faces, n_orig)
+        face_colors = _compute_debug_face_colors(
+            all_faces, n_orig, getattr(comp, '_shared_list', None))
 
     YELLOW = np.array([0.95, 0.85, 0.1], dtype=np.float32)
     # Map each non-parallel disc face back to its index in _all_render_faces.

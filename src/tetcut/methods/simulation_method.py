@@ -4195,13 +4195,24 @@ class FEMMethod(SimulationMethod):
         face_category[any_onplane & ~all_onplane] = 1
         face_category[all_onplane] = 2
 
-        # Debug colors (see _compute_debug_face_colors).
-        face_debug_color = np.tile([0.3, 0.5, 0.8],
+        # Face-category colours. The progressive path builds the superset's
+        # colours here rather than calling _compute_debug_face_colors, so it
+        # must read the SAME table that function does: cut_utils.DEBUG_PALETTE.
+        # It held a second copy of the three literals until 2026-12-22, which
+        # meant figure mode's palette override reached the other site only and
+        # captures came back in the debug colours.
+        from tetcut.cutting.cut_utils import DEBUG_PALETTE as _PAL
+        face_debug_color = np.tile(_PAL['outer'],
                                    (len(face_verts), 1)).astype(np.float32)
-        any_new = np.any(face_verts >= n_orig, axis=1)
-        all_new = np.all(face_verts >= n_orig, axis=1)
-        face_debug_color[any_new & ~all_new] = [0.3, 0.7, 0.4]  # collar
-        face_debug_color[all_new]            = [0.85, 0.1, 0.1] # disc/wound
+        # Coloured by the SAME predicate as the verdict, not by index.
+        # A vertex is on the plane if its index is >= n_orig or snapping put
+        # it there, and shared_list holds the snapped ones. Testing indices
+        # instead painted 4 to 8 per cent of the wound surface collar-green,
+        # because a face is mis-sorted if any ONE of its three vertices was
+        # snapped: 52 snapped vertices mis-coloured 583 faces on cut 1.
+        face_debug_color[face_collar] = _PAL['collar']
+        face_debug_color[face_wound]  = _PAL['wound']
+
         if _dbg_show_dropped:
             face_debug_color[face_dropped_reason == REASON_PURE_ORIG]      = [1.0, 0.0, 1.0]
             face_debug_color[face_dropped_reason == REASON_RECON]          = [0.0, 1.0, 1.0]

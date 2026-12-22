@@ -51,6 +51,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 EXAMPLE = HERE.parent / 'examples' / 'fem_cut.py'
 DEFAULT_OUT = HERE / 'captures'
 _DEBUG_COLORS = [False]   # set from the command line in main()
+_STYLE_FLAGS = []         # forwarded to the example verbatim; see main()
 
 # Each entry: (figure number, shot name, extra flags, what the shot is for).
 # "failures" is several separate runs because each needs a different fix
@@ -113,8 +114,9 @@ def run(mode, extra_flags, out_dir, mesh, shot_prefix, cuts):
         'runpy.run_path(r"%s", run_name="__main__")'
     ) % (EXAMPLE, EXAMPLE)
 
-    cmd = [sys.executable, '-c', boot,
-           '--mesh', mesh, '--auto-cut', '--frame-camera'] + list(extra_flags)
+    cmd = ([sys.executable, '-c', boot,
+            '--mesh', mesh, '--auto-cut', '--frame-camera']
+           + list(extra_flags) + list(_STYLE_FLAGS))
     if os.environ.get('TETCUT_CAPTURE_DEBUG_COLORS'):
         cmd.append('--debug-colors')
     env = build_env(out_dir, mode, shot_prefix)
@@ -148,8 +150,22 @@ def main():
     ap.add_argument('--debug-colors', action='store_true',
                     help='paint faces by category; useful for the '
                          'failure gallery, wrong for the others')
+    ap.add_argument('--figure-mode', action='store_true',
+                    help='capture with the document styling: light '
+                         'background, two-light rig, matte material. What '
+                         'the figures in a write-up should use; the '
+                         'interactive defaults print badly.')
+    ap.add_argument('--edges', action='store_true',
+                    help='with --figure-mode, overlay the surface triangle '
+                         'edges. Off by default: at these element counts the '
+                         'edges close up into a haze at print size.')
     args = ap.parse_args()
     _DEBUG_COLORS[0] = bool(args.debug_colors)
+    del _STYLE_FLAGS[:]
+    if args.figure_mode:
+        _STYLE_FLAGS.append('--figure-mode')
+        if not args.edges:
+            _STYLE_FLAGS.append('--no-figure-edges')
 
     if args.list or not args.mode:
         print(__doc__)

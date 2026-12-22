@@ -31,6 +31,7 @@ from pyGandalf.systems.link_system import LinkSystem
 from pyGandalf.systems.transform_system import TransformSystem
 from pyGandalf.systems.camera_system import CameraSystem
 from tetcut.render.camera_controller import TetCutCameraControllerSystem
+from tetcut.render import figure_mode as _figmode
 from pyGandalf.systems.opengl_rendering_system import OpenGLStaticMeshRenderingSystem
 from pyGandalf.systems.light_system import LightSystem
 
@@ -531,6 +532,22 @@ def main():
                              '(computed from its bounding box). Use for '
                              'screenshots; the default camera is tuned for '
                              'interactive work.')
+    # Presentation styling for screenshots that go into a document. The
+    # interactive defaults are a dark grey background, one overhead light and
+    # a glossy material with no edges drawn, all of which read badly on a
+    # printed page. See tetcut/render/figure_mode.py for what each one does
+    # and why it is scene data rather than a modified shader.
+    parser.add_argument('--figure-mode', dest='figure_mode',
+                        action='store_true', default=False,
+                        help='Light background, two-light rig, matte '
+                             'material and a tetrahedron edge overlay. For '
+                             'figures in a document; wrong for interactive '
+                             'work. Pair with --frame-camera.')
+    parser.add_argument('--no-figure-edges', dest='figure_edges',
+                        action='store_false', default=True,
+                        help='With --figure-mode, draw the surface without '
+                             'the edge overlay. Only useful for showing what '
+                             'the overlay adds.')
     parser.add_argument('--bench-json', dest='bench_json', default=None,
                         metavar='PATH',
                         help='Write every measurement this run produces to '
@@ -551,6 +568,14 @@ def main():
                              'default because it is the better interactive '
                              'experience.')
     args = parser.parse_args()
+
+    if args.figure_mode:
+        # The per-vertex colour path is what lets the wound surface be drawn
+        # in a different colour from the outer surface, which is the only
+        # thing that distinguishes them under even lighting. The flag is
+        # render-side only: it picks a shader and adds a vertex attribute.
+        args.debug_colors = True
+        _figmode.apply_face_palette()
 
     mesh_name    = args.mesh
     target_faces = MESH_CONFIG[mesh_name]
@@ -609,8 +634,14 @@ def main():
             SHADERS_PATH / 'opengl' / 'lit_blinn_phong.vs',
             SHADERS_PATH / 'opengl' / 'lit_blinn_phong.fs')
 
-    OpenGLMaterialLib().build('M_Sphere', MaterialData(
-        'mesh_shader', ['white_texture'], glm.vec4(0.3, 0.5, 0.8, 1.0), 1.0))
+    if args.figure_mode:
+        _figmode.apply_background()
+        OpenGLMaterialLib().build('M_Sphere', MaterialData(
+            'mesh_shader', ['white_texture'],
+            _figmode.SURFACE_COLOR, _figmode.GLOSSINESS))
+    else:
+        OpenGLMaterialLib().build('M_Sphere', MaterialData(
+            'mesh_shader', ['white_texture'], glm.vec4(0.3, 0.5, 0.8, 1.0), 1.0))
 
     print(f"Generating tetrahedral mesh: {mesh_file}.obj ...")
     tet_mesh = build_tetrahedral(
@@ -659,7 +690,8 @@ def main():
     surface_indices = _extract_boundary_faces(tet_mesh.tetrahedra, tet_mesh.vertices)
     initial_normals = _compute_normals(tet_mesh.vertices, surface_indices)
     texcoords       = np.zeros((len(tet_mesh.vertices), 2), dtype=np.float32)
-    initial_colors  = np.tile([0.3, 0.5, 0.8], (len(tet_mesh.vertices), 1)).astype(np.float32)
+    _base_color = (_figmode.FACE_OUTER if args.figure_mode else [0.3, 0.5, 0.8])
+    initial_colors  = np.tile(_base_color, (len(tet_mesh.vertices), 1)).astype(np.float32)
     print(f"  Surface triangles: {len(surface_indices):,}")
     print("=" * 50)
 
@@ -776,10 +808,23 @@ def main():
 
     scene.add_component(sphere, taichi_comp)
 
-    scene.add_component(light, InfoComponent('light'))
-    scene.add_component(light, TransformComponent(glm.vec3(0, 5, 0), glm.vec3(0, 0, 0), glm.vec3(1, 1, 1)))
-    scene.add_component(light, LinkComponent(root))
-    scene.add_component(light, LightComponent(glm.vec3(1.0, 1.0, 1.0), 0.75))
+    if args.figure_mode:
+        # Key and fill. The stock ambient coefficient is 0.1, so a single
+        # light leaves every face turned away from it at 7.5 per cent of the
+        # material colour, which prints as black. The fill raises that floor
+        # using the rig the shader already supports.
+        for _i, (_pos, _col, _amt) in enumerate(_figmode.light_rig()):
+            _l = light if _i == 0 else scene.enroll_entity()
+            scene.add_component(_l, InfoComponent('light%d' % _i))
+            scene.add_component(_l, TransformComponent(
+                _pos, glm.vec3(0, 0, 0), glm.vec3(1, 1, 1)))
+            scene.add_component(_l, LinkComponent(root))
+            scene.add_component(_l, LightComponent(_col, _amt))
+    else:
+        scene.add_component(light, InfoComponent('light'))
+        scene.add_component(light, TransformComponent(glm.vec3(0, 5, 0), glm.vec3(0, 0, 0), glm.vec3(1, 1, 1)))
+        scene.add_component(light, LinkComponent(root))
+        scene.add_component(light, LightComponent(glm.vec3(1.0, 1.0, 1.0), 0.75))
 
     scene.add_component(camera, InfoComponent('camera'))
     _cam_pos = glm.vec3(0, 0, 5)
@@ -809,7 +854,12 @@ def main():
     scene.register_system(CameraSystem([CameraComponent, TransformComponent]))
     scene.register_system(LightSystem([LightComponent, TransformComponent]))
     scene.register_system(TaichiSimulationSystem([TaichiSimulationComponent, StaticMeshComponent]))
-    scene.register_system(OpenGLStaticMeshRenderingSystem([StaticMeshComponent, MaterialComponent, TransformComponent]))
+    if args.figure_mode:
+        scene.register_system(_figmode.FigureRenderingSystem(
+            [StaticMeshComponent, MaterialComponent, TransformComponent],
+            edges=args.figure_edges))
+    else:
+        scene.register_system(OpenGLStaticMeshRenderingSystem([StaticMeshComponent, MaterialComponent, TransformComponent]))
     scene.register_system(TetCutCameraControllerSystem([CameraControllerComponent, CameraComponent, TransformComponent]))
 
     SceneManager().add_scene(scene)

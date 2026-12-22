@@ -1,5 +1,15 @@
 # tetcut
 
+> **This is the canonical repository, and `master` is the branch to read.**
+> All development happens here.
+>
+> `panosanton/pyGandalf` is a fork of
+> [papagiannakis/pyGandalf](https://github.com/papagiannakis/pyGandalf) that
+> carried an earlier version of this work under `thesis_utilities/`. It was
+> frozen at `81f547d` when development moved here, and its 35 branches belong
+> to that history rather than to this project. The pyGandalf that `tetcut`
+> imports is a stock upstream checkout, never the fork.
+
 Interactive GPU cutting of tetrahedral meshes with corotational FEM, built as
 an extension package for [pyGandalf](https://github.com/papagiannakis/pyGandalf).
 
@@ -31,11 +41,12 @@ dataset generation.
 
 ## Install
 
-pyGandalf has no PyPI release, so install it first from a checkout, then this
+pyGandalf has no PyPI release, so install it from a checkout first, then this
 package. Both editable:
 
-    pip install -e path/to/pyGandalf
-    pip install -e path/to/tetcut
+    git clone https://github.com/papagiannakis/pyGandalf
+    pip install -e pyGandalf
+    pip install -e tetcut
 
 ## Run
 

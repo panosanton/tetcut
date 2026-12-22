@@ -110,6 +110,16 @@ The renderer itself needs nothing: pyGandalf asks for an OpenGL 4.1 core
 context and sets `OPENGL_FORWARD_COMPAT` on Darwin, and every shader here is
 `#version 330 core` or `410 core`, all within macOS's 4.1 ceiling.
 
+## License
+
+The source code is under the Apache License 2.0; see `LICENSE` and `NOTICE`.
+
+That licence covers the code only. The 3D models bundled under
+`src/tetcut/assets/models/` are third-party content with their own terms, and
+several of them prohibit commercial use. Per-file sources, the Stanford 3D
+Scanning Repository's terms and the citations it asks for are recorded in
+[`src/tetcut/assets/models/PROVENANCE.md`](src/tetcut/assets/models/PROVENANCE.md).
+
 ## Relationship to pyGandalf
 
 `tetcut` uses only pyGandalf's public extension points: it registers its own

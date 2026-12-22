@@ -1,0 +1,30 @@
+tetcut
+Copyright 2026 panosanton
+
+This product includes software developed as part of an MSc thesis on
+interactive cutting of tetrahedral meshes.
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+-------------------------------------------------------------------------------
+Scope of that licence
+-------------------------------------------------------------------------------
+
+The Apache 2.0 licence in LICENSE covers the SOURCE CODE of this package: the
+contents of src/tetcut/ (excluding the bundled meshes, see below), examples/,
+tools/ and tests/.
+
+It does NOT cover the 3D models bundled under
+src/tetcut/assets/models/. Those are third-party content, they carry their own
+terms, and several of them prohibit commercial use. See
+src/tetcut/assets/models/PROVENANCE.md for the per-file position. Nothing in
+LICENSE grants any right over them.
+
+-------------------------------------------------------------------------------
+Dependencies
+-------------------------------------------------------------------------------
+
+pyGandalf (https://github.com/papagiannakis/pyGandalf), the rendering and ECS
+framework this package extends, is licensed under the Apache License 2.0. It is
+imported as a dependency and is not modified or vendored here; it is not
+included in this repository.
